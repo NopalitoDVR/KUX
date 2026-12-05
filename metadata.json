@@ -1,0 +1,8 @@
+{
+  "name": "Remix FINANZAS 360",
+  "description": "Plataforma de finanzas personales con partida doble simplificada, control avanzado de tarjetas de crédito, MSI, inversiones y proyecciones financieras en MXN y multimoneda.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
