@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="KUX">
+  <defs>
+    <radialGradient id="kuxGlow" cx="50%" cy="38%" r="55%">
+      <stop offset="0%" stop-color="#10b981" stop-opacity="0.22" />
+      <stop offset="100%" stop-color="#09090b" stop-opacity="0" />
+    </radialGradient>
+    <linearGradient id="kuxEmerald" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#34d399" />
+      <stop offset="55%" stop-color="#10b981" />
+      <stop offset="100%" stop-color="#059669" />
+    </linearGradient>
+    <linearGradient id="kuxCard" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#141418" />
+      <stop offset="100%" stop-color="#09090b" />
+    </linearGradient>
+  </defs>
+
+  <!-- Full-bleed dark background for Android maskable safe zone -->
+  <rect width="512" height="512" fill="#09090b" />
+
+  <!-- Rounded app tile surface -->
+  <rect x="28" y="28" width="456" height="456" rx="108" fill="url(#kuxCard)" stroke="#10b981" stroke-opacity="0.28" stroke-width="4" />
+
+  <!-- Subtle emerald ambient glow -->
+  <circle cx="256" cy="240" r="190" fill="url(#kuxGlow)" />
+
+  <!-- Stylized geometric "K" monogram inside central safe zone (132..380) -->
+  <!-- Left vertical pillar -->
+  <rect x="148" y="132" width="54" height="248" rx="18" fill="url(#kuxEmerald)" />
+
+  <!-- Upper diagonal wing -->
+  <path
+    d="M214 248 L302 142 C311 131 327 129 339 138 L354 150 C366 159 368 176 358 188 L270 288 Z"
+    fill="url(#kuxEmerald)"
+  />
+
+  <!-- Lower diagonal leg -->
+  <path
+    d="M236 244 L282 244 L362 342 C371 354 369 371 357 380 L342 391 C330 400 313 398 304 386 L218 278 Z"
+    fill="#10b981"
+  />
+
+  <!-- Crisp emerald accent node -->
+  <circle cx="348" cy="144" r="10" fill="#6ee7b7" opacity="0.9" />
+</svg>

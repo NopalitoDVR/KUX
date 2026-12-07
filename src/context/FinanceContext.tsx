@@ -200,12 +200,13 @@ interface FinanceContextValue {
   linkProfileByCode: (params: {
     code: string;
     relationship: CircleRelationship;
+    customLabel?: string;
     canViewFinances: boolean;
     contactNameIfNew?: string;
   }) => Promise<{ ok: boolean; message: string }>;
   updateCircleLink: (
     linkId: string,
-    patch: Partial<Pick<CircleLink, 'relationship' | 'canViewFinances'>>
+    patch: Partial<Pick<CircleLink, 'relationship' | 'customLabel' | 'canViewFinances'>>
   ) => void;
   removeCircleLink: (linkId: string) => void;
   sendTransferNotice: (params: {
@@ -355,10 +356,106 @@ interface FinanceContextValue {
 
 const FinanceContext = createContext<FinanceContextValue | null>(null);
 
+const SESSION_LAST_ACTIVITY_KEY = 'kux_last_activity';
+const SESSION_ACTIVE_KEY = 'kux_active_session';
+const OAUTH_PENDING_KEY = 'kux_oauth_pending';
+const SESSION_INACTIVITY_LIMIT_MS = 10 * 60 * 1000; // 10 minutos (600,000 ms)
+const ACTIVITY_THROTTLE_MS = 15 * 1000; // 15 segundos
+const OAUTH_PENDING_WINDOW_MS = 5 * 60 * 1000;
+
+interface PersistedSessionState {
+  active: true;
+  profileId: string;
+  mode: 'cloud' | 'local';
+}
+
+function readPersistedSessionRaw(): {
+  session: PersistedSessionState | null;
+  lastActivity: number | null;
+} {
+  try {
+    const rawSession = localStorage.getItem(SESSION_ACTIVE_KEY);
+    const rawLast = localStorage.getItem(SESSION_LAST_ACTIVITY_KEY);
+    const lastActivity = rawLast !== null ? Number(rawLast) : null;
+    if (!rawSession) {
+      return {
+        session: null,
+        lastActivity: lastActivity !== null && Number.isFinite(lastActivity) ? lastActivity : null,
+      };
+    }
+    const parsed = JSON.parse(rawSession) as Partial<PersistedSessionState>;
+    if (
+      parsed &&
+      parsed.active === true &&
+      typeof parsed.profileId === 'string' &&
+      parsed.profileId.length > 0 &&
+      (parsed.mode === 'cloud' || parsed.mode === 'local')
+    ) {
+      return {
+        session: {
+          active: true,
+          profileId: parsed.profileId,
+          mode: parsed.mode,
+        },
+        lastActivity: lastActivity !== null && Number.isFinite(lastActivity) ? lastActivity : null,
+      };
+    }
+    return { session: null, lastActivity: null };
+  } catch {
+    return { session: null, lastActivity: null };
+  }
+}
+
+function readValidActiveSession(): PersistedSessionState | null {
+  const { session, lastActivity } = readPersistedSessionRaw();
+  if (!session || lastActivity === null) return null;
+  if (Date.now() - lastActivity >= SESSION_INACTIVITY_LIMIT_MS) return null;
+  return session;
+}
+
+function markSessionActive(profileId: string, mode: 'cloud' | 'local'): void {
+  try {
+    const payload: PersistedSessionState = { active: true, profileId, mode };
+    localStorage.setItem(SESSION_ACTIVE_KEY, JSON.stringify(payload));
+    localStorage.setItem(SESSION_LAST_ACTIVITY_KEY, String(Date.now()));
+  } catch {
+    // Ignore storage quota / private mode issues
+  }
+}
+
+function touchLastActivity(timestamp = Date.now()): void {
+  try {
+    localStorage.setItem(SESSION_LAST_ACTIVITY_KEY, String(timestamp));
+  } catch {
+    // Ignore storage issues
+  }
+}
+
+function clearPersistedSession(): void {
+  try {
+    localStorage.removeItem(SESSION_ACTIVE_KEY);
+    localStorage.removeItem(SESSION_LAST_ACTIVITY_KEY);
+  } catch {
+    // Ignore storage issues
+  }
+}
+
+function consumeFreshOAuthReturnFlag(): boolean {
+  try {
+    const raw = sessionStorage.getItem(OAUTH_PENDING_KEY);
+    if (!raw) return false;
+    sessionStorage.removeItem(OAUTH_PENDING_KEY);
+    const ts = Number(raw);
+    return Number.isFinite(ts) && Date.now() - ts < OAUTH_PENDING_WINDOW_MS;
+  } catch {
+    return false;
+  }
+}
+
 export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [rawDb, setRawDb] = useState<FinanceDatabase>(() => createEmptyDatabase('dark'));
   const [loading, setLoading] = useState(true);
-  const [isLocked, setIsLocked] = useState(false);
+  const [isLocked, setIsLocked] = useState<boolean>(() => !readValidActiveSession());
   const [activeRoute, setActiveRoute] = useState<NavigationRoute>('dashboard');
   const [toast, setToast] = useState<ToastMessage | null>(null);
 
@@ -407,15 +504,111 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
     };
   }, []);
 
+  const performFullSignOut = useCallback(
+    async (message?: string) => {
+      clearPersistedSession();
+      await signOutSupabase();
+      setCloudSessionUserId(null);
+      cloudSessionUserIdRef.current = null;
+      setPendingGoogleAuthUser(null);
+      setCloudSyncState(isSupabaseConfigured ? 'idle' : 'local');
+      setIsLocked(true);
+      if (message) {
+        notify(message, 'info');
+      }
+    },
+    [notify]
+  );
+
+  // Track user interaction (throttled every 15s) and enforce 10-minute inactivity auto-logout
+  useEffect(() => {
+    if (isLocked) return;
+
+    // Ensure last activity timestamp exists as soon as session is unlocked
+    const { lastActivity } = readPersistedSessionRaw();
+    const initialNow = Date.now();
+    if (lastActivity === null || initialNow - lastActivity >= SESSION_INACTIVITY_LIMIT_MS) {
+      touchLastActivity(initialNow);
+    }
+
+    let lastThrottledWrite = lastActivity ?? initialNow;
+
+    const handleUserActivity = () => {
+      const now = Date.now();
+      if (now - lastThrottledWrite >= ACTIVITY_THROTTLE_MS) {
+        lastThrottledWrite = now;
+        touchLastActivity(now);
+      }
+    };
+
+    const checkInactivity = () => {
+      const { session, lastActivity: storedTs } = readPersistedSessionRaw();
+      if (!session || storedTs === null || Date.now() - storedTs >= SESSION_INACTIVITY_LIMIT_MS) {
+        void performFullSignOut('Tu sesión se cerró automáticamente tras 10 minutos de inactividad.');
+      }
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        checkInactivity();
+      }
+    };
+
+    const events: Array<keyof WindowEventMap> = [
+      'mousedown',
+      'mousemove',
+      'keydown',
+      'scroll',
+      'touchstart',
+      'click',
+    ];
+    for (const ev of events) {
+      window.addEventListener(ev, handleUserActivity, { passive: true });
+    }
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    const intervalId = window.setInterval(checkInactivity, ACTIVITY_THROTTLE_MS);
+
+    return () => {
+      for (const ev of events) {
+        window.removeEventListener(ev, handleUserActivity);
+      }
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.clearInterval(intervalId);
+    };
+  }, [isLocked, performFullSignOut]);
+
   useEffect(() => {
     let mounted = true;
     const bootstrap = async () => {
       const loaded = await storageRepository.load();
       if (!mounted) return;
 
+      const validPersisted = readValidActiveSession();
+
       if (!isSupabaseConfigured || !supabase) {
-        setRawDb(loaded);
-        setIsLocked(loaded.profiles.length === 0 || loaded.settings.requireLockOnStart !== false);
+        if (
+          validPersisted &&
+          validPersisted.mode === 'local' &&
+          loaded.profiles.some((p) => p.id === validPersisted.profileId)
+        ) {
+          const syncedLoaded: FinanceDatabase =
+            loaded.settings.activeProfileId === validPersisted.profileId
+              ? loaded
+              : {
+                  ...loaded,
+                  settings: {
+                    ...loaded.settings,
+                    activeProfileId: validPersisted.profileId,
+                  },
+                };
+          touchLastActivity();
+          setRawDb(syncedLoaded);
+          setIsLocked(false);
+        } else {
+          clearPersistedSession();
+          setRawDb(loaded);
+          setIsLocked(true);
+        }
         setLoading(false);
         return;
       }
@@ -423,7 +616,29 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
       const session = await getSupabaseSession();
       if (!mounted) return;
 
+      const isFreshOAuthReturn = consumeFreshOAuthReturnFlag();
+
       if (session?.user) {
+        const isStillActiveSession =
+          (validPersisted &&
+            validPersisted.mode === 'cloud' &&
+            validPersisted.profileId === session.user.id) ||
+          isFreshOAuthReturn;
+
+        if (!isStillActiveSession) {
+          // Session expired (>= 10 min inactivity) or was never actively unlocked
+          clearPersistedSession();
+          await signOutSupabase();
+          if (!mounted) return;
+          setCloudSessionUserId(null);
+          cloudSessionUserIdRef.current = null;
+          setRawDb(loaded);
+          setCloudSyncState('idle');
+          setIsLocked(true);
+          setLoading(false);
+          return;
+        }
+
         setCloudSessionUserId(session.user.id);
         cloudSessionUserIdRef.current = session.user.id;
         setCloudSyncState('syncing');
@@ -449,16 +664,18 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
         }
 
         if (hydrated.db) {
+          markSessionActive(session.user.id, 'cloud');
           setRawDb(hydrated.db);
           void storageRepository.save(hydrated.db);
           setCloudSyncState('synced');
-          setIsLocked(hydrated.db.settings.requireLockOnStart !== false);
+          setIsLocked(false);
           setLoading(false);
           return;
         }
       }
 
       // No active Supabase session yet
+      clearPersistedSession();
       setRawDb(loaded);
       setCloudSyncState('idle');
       setIsLocked(true);
@@ -476,10 +693,12 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
     const { data: authListener } = supabase.auth.onAuthStateChange((event, session) => {
       if (!mounted) return;
       if (event === 'SIGNED_OUT' || !session?.user) {
+        clearPersistedSession();
         setCloudSessionUserId(null);
         cloudSessionUserIdRef.current = null;
         setPendingGoogleAuthUser(null);
         setCloudSyncState('idle');
+        setIsLocked(true);
         return;
       }
 
@@ -501,6 +720,7 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
             });
             setIsLocked(true);
           } else if (hydrated.db) {
+            markSessionActive(session.user.id, 'cloud');
             setPendingGoogleAuthUser(null);
             setRawDb(hydrated.db);
             void storageRepository.save(hydrated.db);
@@ -524,7 +744,7 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
     return {
       id: 'prof_default',
       nombre: 'Principal',
-      grupo: 'Pareja',
+      grupo: 'Personal',
       rol: 'Admin',
       pin: '1234',
       temaColor: 'emerald',
@@ -678,6 +898,7 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
         void storageRepository.save(hydrated.db);
         setCloudSyncState('synced');
       }
+      markSessionActive(res.user.id, 'cloud');
       setPendingGoogleAuthUser(null);
       setIsLocked(false);
       notify(`Sesión sincronizada con Supabase (${hydrated.ownProfile?.nombre ?? email}).`);
@@ -692,6 +913,11 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
   }> => {
     if (!isSupabaseConfigured) {
       return { ok: false, message: 'Supabase no está configurado en este entorno.' };
+    }
+    try {
+      sessionStorage.setItem(OAUTH_PENDING_KEY, String(Date.now()));
+    } catch {
+      // Ignore sessionStorage restrictions
     }
     return signInWithGoogleSupabase();
   }, []);
@@ -737,7 +963,7 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
       const created: FamilyProfile = {
         id: userId,
         nombre: input.fullName.trim(),
-        grupo: 'Pareja',
+        grupo: 'Personal',
         rol: 'Admin',
         pin: input.pin,
         isDefaultPin: false,
@@ -778,6 +1004,7 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
         return next;
       });
 
+      markSessionActive(userId, 'cloud');
       setIsLocked(false);
       notify(`Cuenta vinculada con Google. Tu código de vínculo es ${linkCode}.`);
       return { ok: true, profile: created };
@@ -786,14 +1013,8 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
   );
 
   const signOutCloudSession = useCallback(async () => {
-    await signOutSupabase();
-    setCloudSessionUserId(null);
-    cloudSessionUserIdRef.current = null;
-    setPendingGoogleAuthUser(null);
-    setCloudSyncState(isSupabaseConfigured ? 'idle' : 'local');
-    setIsLocked(true);
-    notify('Sesión en la nube cerrada.', 'info');
-  }, [notify]);
+    await performFullSignOut('Sesión cerrada correctamente.');
+  }, [performFullSignOut]);
 
   const setViewScope = useCallback(
     (scope: ViewScope) => {
@@ -810,26 +1031,28 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   const unlockProfile = useCallback(
     (profileId: string) => {
-      commit((prev) => {
-        const target = prev.profiles.find((p) => p.id === profileId) ?? prev.profiles[0];
-        if (!target) return prev;
-        return {
-          ...prev,
-          settings: {
-            ...prev.settings,
-            activeProfileId: target.id,
-            theme: target.modoOscuro ?? prev.settings.theme,
-          },
-        };
-      });
+      const target =
+        rawDbRef.current.profiles.find((p) => p.id === profileId) ?? rawDbRef.current.profiles[0];
+      if (!target) return;
+      commit((prev) => ({
+        ...prev,
+        settings: {
+          ...prev.settings,
+          activeProfileId: target.id,
+          theme: target.modoOscuro ?? prev.settings.theme,
+        },
+      }));
+      const mode: 'cloud' | 'local' =
+        isSupabaseConfigured && cloudSessionUserIdRef.current === target.id ? 'cloud' : 'local';
+      markSessionActive(target.id, mode);
       setIsLocked(false);
     },
     [commit]
   );
 
   const lockApp = useCallback(() => {
-    setIsLocked(true);
-  }, []);
+    void performFullSignOut('Sesión cerrada.');
+  }, [performFullSignOut]);
 
   const setRequireLockOnStart = useCallback(
     (enabled: boolean) => {
@@ -913,7 +1136,7 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
         const createdCloud: FamilyProfile = {
           id: supaRes.user.id,
           nombre: input.nombre.trim(),
-          grupo: 'Pareja',
+          grupo: 'Personal',
           rol: 'Admin',
           pin: input.pin,
           isDefaultPin: false,
@@ -950,6 +1173,7 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
           scheduleVaultSync(next, supaRes.user!.id);
           return next;
         });
+        markSessionActive(supaRes.user.id, 'cloud');
         setIsLocked(false);
         notify(`Cuenta sincronizada creada para ${createdCloud.nombre} (${linkCode}).`);
         return { ok: true, profile: createdCloud };
@@ -959,7 +1183,7 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
       const created: FamilyProfile = {
         id: generateId('prof'),
         nombre: input.nombre.trim(),
-        grupo: 'Pareja',
+        grupo: 'Personal',
         rol: 'Admin',
         pin: input.pin,
         isDefaultPin: false,
@@ -989,6 +1213,7 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
           viewScope: { mode: 'individual', profileId: created.id },
         },
       }));
+      markSessionActive(created.id, 'local');
       setIsLocked(false);
       notify(`Cuenta creada para ${created.nombre}. Tu código de vínculo es ${linkCode}.`);
       return { ok: true, profile: created };
@@ -1121,6 +1346,7 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
     async (params: {
       code: string;
       relationship: CircleRelationship;
+      customLabel?: string;
       canViewFinances: boolean;
       contactNameIfNew?: string;
     }): Promise<{ ok: boolean; message: string }> => {
@@ -1135,6 +1361,7 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
       const effectiveCanView =
         params.relationship === 'friend' ? false : Boolean(params.canViewFinances);
+      const cleanCustomLabel = params.customLabel?.trim() || undefined;
 
       // Cloud mode via Supabase RPC find_profile_by_link_code + connections table
       if (isSupabaseConfigured && cloudSessionUserIdRef.current) {
@@ -1165,6 +1392,18 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
         }
 
         await refreshCloudData();
+        if (cleanCustomLabel) {
+          const targetId = lookup.profile.id;
+          commit((prev) => ({
+            ...prev,
+            circleLinks: (prev.circleLinks ?? []).map((l) =>
+              (l.fromProfileId === uid && l.toProfileId === targetId) ||
+              (l.toProfileId === uid && l.fromProfileId === targetId)
+                ? { ...l, customLabel: cleanCustomLabel }
+                : l
+            ),
+          }));
+        }
         const msg = `${lookup.profile.full_name} se vinculó a tu círculo en la nube.`;
         notify(msg);
         return { ok: true, message: msg };
@@ -1190,6 +1429,7 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
                 ? {
                     ...l,
                     relationship: params.relationship,
+                    customLabel: cleanCustomLabel ?? l.customLabel,
                     canViewFinances: effectiveCanView,
                   }
                 : l
@@ -1205,6 +1445,7 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
           fromProfileId: activeProfile.id,
           toProfileId: existingTarget.id,
           relationship: params.relationship,
+          customLabel: cleanCustomLabel,
           canViewFinances: effectiveCanView,
           createdAt: new Date().toISOString(),
         };
@@ -1236,7 +1477,10 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
       const newProfile: FamilyProfile = {
         id: generateId('prof'),
         nombre: contactName,
-        grupo: groupMap[params.relationship],
+        grupo:
+          cleanCustomLabel === 'Roomie' || cleanCustomLabel === 'Otro'
+            ? cleanCustomLabel
+            : groupMap[params.relationship],
         rol: 'Miembro',
         pin: '1234',
         isDefaultPin: true,
@@ -1263,6 +1507,7 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
         fromProfileId: activeProfile.id,
         toProfileId: newProfile.id,
         relationship: params.relationship,
+        customLabel: cleanCustomLabel,
         canViewFinances: effectiveCanView,
         createdAt: new Date().toISOString(),
       };
@@ -1283,9 +1528,11 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const updateCircleLink = useCallback(
     (
       linkId: string,
-      patch: Partial<Pick<CircleLink, 'relationship' | 'canViewFinances'>>
+      patch: Partial<Pick<CircleLink, 'relationship' | 'customLabel' | 'canViewFinances'>>
     ) => {
       const existing = (rawDbRef.current.circleLinks ?? []).find((l) => l.id === linkId);
+      const nextCustomLabel =
+        patch.customLabel !== undefined ? patch.customLabel.trim() || undefined : undefined;
       commit((prev) => ({
         ...prev,
         circleLinks: (prev.circleLinks ?? []).map((l) => {
@@ -1301,6 +1548,8 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
           return {
             ...l,
             relationship: nextRel,
+            customLabel:
+              patch.customLabel !== undefined ? nextCustomLabel : l.customLabel,
             canViewFinances: nextCanView,
             ...(isRequester
               ? { shareFinancesRequester: nextCanView }
@@ -1309,7 +1558,12 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
         }),
       }));
 
-      if (isSupabaseConfigured && cloudSessionUserIdRef.current && existing) {
+      if (
+        isSupabaseConfigured &&
+        cloudSessionUserIdRef.current &&
+        existing &&
+        (patch.relationship !== undefined || patch.canViewFinances !== undefined)
+      ) {
         void updateConnectionPermissionRemote({
           connectionId: linkId,
           currentUserId: cloudSessionUserIdRef.current,
@@ -1323,7 +1577,11 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
         });
       }
 
-      notify('Permisos del vínculo actualizados.');
+      notify(
+        patch.customLabel !== undefined && patch.canViewFinances === undefined
+          ? 'Etiqueta del contacto actualizada.'
+          : 'Permisos del vínculo actualizados.'
+      );
     },
     [activeProfile.id, commit, notify, refreshCloudData]
   );

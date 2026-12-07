@@ -15,7 +15,7 @@ export type CompoundingFrequency =
   | 'annual'
   | 'maturity';
 
-export type ProfileGroup = 'Pareja' | 'Familia' | 'Amigo';
+export type ProfileGroup = 'Personal' | 'Pareja' | 'Familia' | 'Amigo' | 'Roomie' | 'Otro';
 
 export type ProfileRole = 'Admin' | 'Miembro';
 
@@ -62,6 +62,7 @@ export interface CircleLink {
   fromProfileId: string;
   toProfileId: string;
   relationship: CircleRelationship;
+  customLabel?: string; // Etiqueta personalizada (ej. "Pareja", "Familia", "Amigo", "Roomie", "Otro")
   canViewFinances: boolean; // Siempre false cuando relationship === 'friend'
   shareFinancesRequester?: boolean;
   shareFinancesTarget?: boolean;

@@ -63,15 +63,24 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
   defaultAccountId,
   onClose,
 }) => {
-  const { db, rawDb, activeProfile, profileMap, viewScope, addTransaction, updateTransaction, addCategory } =
-    useFinance();
+  const {
+    db,
+    rawDb,
+    activeProfile,
+    financeVisibleProfiles,
+    profileMap,
+    viewScope,
+    addTransaction,
+    updateTransaction,
+    addCategory,
+  } = useFinance();
 
   const [type, setType] = useState<TransactionType>(defaultType);
   const [ownerId, setOwnerId] = useState<string>(activeProfile.id);
   const [esTransferenciaInterna, setEsTransferenciaInterna] = useState(false);
   const [perfilOrigenId, setPerfilOrigenId] = useState<string>(activeProfile.id);
   const [perfilDestinoId, setPerfilDestinoId] = useState<string>(
-    rawDb.profiles.find((p) => p.id !== activeProfile.id)?.id ?? activeProfile.id
+    financeVisibleProfiles.find((p) => p.id !== activeProfile.id)?.id ?? activeProfile.id
   );
   const [description, setDescription] = useState('');
   const [amountOriginal, setAmountOriginal] = useState('');
@@ -948,7 +957,7 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
           )}
 
           {/* Family Attribution & Internal KUX Transfer Block */}
-          {rawDb.profiles.length > 1 && (type === 'transfer' || type === 'expense' || type === 'income') && (
+          {financeVisibleProfiles.length > 1 && (type === 'transfer' || type === 'expense' || type === 'income') && (
             <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50/80 dark:bg-zinc-900/40 p-3.5 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <label className="flex items-center gap-2.5 text-xs font-semibold text-zinc-900 dark:text-zinc-100 cursor-pointer">
@@ -982,9 +991,9 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
                       onChange={(e) => setOwnerId(e.target.value)}
                       className="rounded-md border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-[#09090B] px-2 py-1 text-xs font-medium text-zinc-900 dark:text-zinc-100"
                     >
-                      {rawDb.profiles.map((p) => (
+                      {financeVisibleProfiles.map((p) => (
                         <option key={p.id} value={p.id}>
-                          {p.nombre}
+                          {p.id === activeProfile.id ? `${p.nombre} (Tú)` : p.nombre}
                         </option>
                       ))}
                     </select>
@@ -1009,9 +1018,9 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
                         }}
                         className="w-full rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-[#09090B] px-2.5 py-1.5 text-xs font-medium text-zinc-900 dark:text-zinc-100"
                       >
-                        {rawDb.profiles.map((p) => (
+                        {financeVisibleProfiles.map((p) => (
                           <option key={p.id} value={p.id}>
-                            {p.nombre} ({p.grupo})
+                            {p.id === activeProfile.id ? `${p.nombre} (Tú)` : p.nombre}
                           </option>
                         ))}
                       </select>
@@ -1030,9 +1039,9 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
                         }}
                         className="w-full rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-[#09090B] px-2.5 py-1.5 text-xs font-medium text-zinc-900 dark:text-zinc-100"
                       >
-                        {rawDb.profiles.map((p) => (
+                        {financeVisibleProfiles.map((p) => (
                           <option key={p.id} value={p.id}>
-                            {p.nombre} ({p.grupo})
+                            {p.id === activeProfile.id ? `${p.nombre} (Tú)` : p.nombre}
                           </option>
                         ))}
                       </select>

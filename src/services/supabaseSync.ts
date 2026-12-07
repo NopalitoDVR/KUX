@@ -83,6 +83,7 @@ export interface SupabaseVaultPayload {
     fondoPantalla?: FamilyProfile['fondoPantalla'];
     fotoPerfil?: string;
     colorTag?: string;
+    linkLabels?: Record<string, string>;
   };
 }
 
@@ -147,7 +148,7 @@ export function profileRowToFamilyProfile(
   return {
     id: row.id,
     nombre: row.full_name?.trim() || existing?.nombre || 'Usuario KUX',
-    grupo: options?.grupo ?? existing?.grupo ?? 'Pareja',
+    grupo: options?.grupo ?? existing?.grupo ?? 'Personal',
     rol: options?.rol ?? existing?.rol ?? 'Admin',
     pin:
       typeof row.pin_code === 'string' && /^\d{4}$/.test(row.pin_code)
@@ -639,6 +640,16 @@ export function extractUserVaultPayload(db: FinanceDatabase, userId: string): Su
   const userSplitBills = (db.splitBills ?? []).filter((s) => s.ownerId === userId);
   const userProfile = db.profiles.find((p) => p.id === userId);
 
+  const linkLabels: Record<string, string> = {};
+  for (const link of db.circleLinks ?? []) {
+    if (!link.customLabel?.trim()) continue;
+    if (link.fromProfileId === userId) {
+      linkLabels[link.toProfileId] = link.customLabel.trim();
+    } else if (link.toProfileId === userId) {
+      linkLabels[link.fromProfileId] = link.customLabel.trim();
+    }
+  }
+
   return {
     version: db.version,
     updatedAt: new Date().toISOString(),
@@ -669,8 +680,9 @@ export function extractUserVaultPayload(db: FinanceDatabase, userId: string): Su
           fondoPantalla: userProfile.fondoPantalla,
           fotoPerfil: userProfile.fotoPerfil,
           colorTag: userProfile.colorTag,
+          linkLabels,
         }
-      : undefined,
+      : { linkLabels },
   };
 }
 
@@ -966,13 +978,30 @@ export async function hydrateCloudWorkspace(
   const vaultsMap = await fetchFinancialVaultsRemote(permittedVaultUserIds);
   const ownVault = vaultsMap.get(sessionUser.id);
 
+  // Restore saved custom relationship labels (from vault preferences or local cache)
+  const localLabelByOtherId = new Map<string, string>();
+  for (const localLink of currentLocalDb.circleLinks ?? []) {
+    if (!localLink.customLabel?.trim()) continue;
+    const oid =
+      localLink.fromProfileId === sessionUser.id ? localLink.toProfileId : localLink.fromProfileId;
+    localLabelByOtherId.set(oid, localLink.customLabel.trim());
+  }
+  const savedVaultLabels = ownVault?.profilePreferences?.linkLabels ?? {};
+  for (const link of circleLinks) {
+    const oid = link.fromProfileId === sessionUser.id ? link.toProfileId : link.fromProfileId;
+    const customLabel = savedVaultLabels[oid]?.trim() || localLabelByOtherId.get(oid);
+    if (customLabel) {
+      link.customLabel = customLabel;
+    }
+  }
+
   // Keep any local biometric credentials saved on this device
   const localProfileMap = new Map(currentLocalDb.profiles.map((p) => [p.id, p]));
   const authProvider: FamilyProfile['authProvider'] =
     sessionUser.app_metadata?.provider === 'google' ? 'google' : 'manual';
 
   const ownProfile = profileRowToFamilyProfile(ownRow, {
-    grupo: 'Pareja',
+    grupo: 'Personal',
     rol: 'Admin',
     prefs: ownVault?.profilePreferences,
     existingLocal: localProfileMap.get(ownRow.id),

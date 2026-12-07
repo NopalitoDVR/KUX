@@ -52,7 +52,8 @@ export const AccountModal: React.FC<AccountModalProps> = ({
   onClose,
   onOpenAdjustment,
 }) => {
-  const { db, rawDb, activeProfile, viewScope, addAccount, updateAccount } = useFinance();
+  const { db, rawDb, activeProfile, financeVisibleProfiles, viewScope, addAccount, updateAccount } =
+    useFinance();
 
   const [type, setType] = useState<AccountType>(defaultType);
   const [ownerId, setOwnerId] = useState<string>(activeProfile.id);
@@ -683,9 +684,9 @@ export const AccountModal: React.FC<AccountModalProps> = ({
                 onChange={(e) => setOwnerId(e.target.value)}
                 className="w-full rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#09090B] px-3 py-2 text-sm text-zinc-900 dark:text-zinc-100 focus:border-emerald-500 focus:outline-none"
               >
-                {rawDb.profiles.map((p) => (
+                {financeVisibleProfiles.map((p) => (
                   <option key={p.id} value={p.id}>
-                    {p.nombre} ({p.grupo})
+                    {p.id === activeProfile.id ? `${p.nombre} (Tú)` : p.nombre}
                   </option>
                 ))}
               </select>

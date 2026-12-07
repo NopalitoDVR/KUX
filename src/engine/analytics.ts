@@ -47,15 +47,11 @@ export function getFinanceVisibleProfileIds(
 
   if (!selfId) return new Set();
 
+  const allowed = new Set<string>([selfId]);
   if (!circleLinks || circleLinks.length === 0) {
-    // Fallback when no circleLinks exist yet: show self + Pareja/Familia (exclude Amigo)
-    const fallback = profiles
-      .filter((p) => p.id === selfId || p.grupo !== 'Amigo')
-      .map((p) => p.id);
-    return new Set(fallback);
+    return allowed;
   }
 
-  const allowed = new Set<string>([selfId]);
   for (const link of circleLinks) {
     if (link.relationship === 'friend' || !link.canViewFinances) continue;
     if (link.fromProfileId === selfId && validIds.has(link.toProfileId)) {
@@ -77,11 +73,10 @@ export function getVisibleOwnerIds(
   activeProfileId?: string,
   circleLinks?: CircleLink[]
 ): Set<string> {
+  const fallbackSelf = activeProfileId || profiles[0]?.id;
   const allowedIds = activeProfileId
     ? getFinanceVisibleProfileIds(profiles, activeProfileId, circleLinks)
-    : new Set(profiles.filter((p) => p.grupo !== 'Amigo').map((p) => p.id));
-
-  const fallbackSelf = activeProfileId || profiles[0]?.id;
+    : new Set(fallbackSelf ? [fallbackSelf] : []);
 
   if (!viewScope || viewScope.mode === 'all') {
     return allowedIds.size > 0
@@ -90,7 +85,7 @@ export function getVisibleOwnerIds(
   }
   if (viewScope.mode === 'couple') {
     const couple = profiles
-      .filter((p) => allowedIds.has(p.id) && p.grupo === 'Pareja')
+      .filter((p) => allowedIds.has(p.id) && (p.id === fallbackSelf || p.grupo === 'Pareja'))
       .map((p) => p.id);
     return new Set(couple.length > 0 ? couple : fallbackSelf ? [fallbackSelf] : []);
   }

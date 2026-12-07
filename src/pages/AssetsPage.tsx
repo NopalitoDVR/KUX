@@ -34,6 +34,7 @@ export const AssetsPage: React.FC = () => {
     db,
     rawDb,
     activeProfile,
+    financeVisibleProfiles,
     profileMap,
     viewScope,
     addPhysicalAsset,
@@ -475,9 +476,9 @@ export const AssetsPage: React.FC = () => {
                     onChange={(e) => setOwnerId(e.target.value)}
                     className="w-full rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#09090B] px-3 py-2 text-sm text-zinc-900 dark:text-zinc-100"
                   >
-                    {rawDb.profiles.map((p) => (
+                    {financeVisibleProfiles.map((p) => (
                       <option key={p.id} value={p.id}>
-                        {p.nombre} ({p.grupo})
+                        {p.id === activeProfile.id ? `${p.nombre} (Tú)` : p.nombre}
                       </option>
                     ))}
                   </select>

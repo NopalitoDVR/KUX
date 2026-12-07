@@ -211,25 +211,14 @@ export const ExpenseSplitPage: React.FC = () => {
   const [editingBillId, setEditingBillId] = useState<string | null>(null);
   const [billName, setBillName] = useState('Cena con amigos');
   const [billDate, setBillDate] = useState(() => getMexicoCityTodayISO());
-  const [participants, setParticipants] = useState<SplitParticipant[]>(() => {
-    const initial: SplitParticipant[] = [
-      {
-        id: selfParticipantId,
-        name: activeProfile.nombre,
-        profileId: activeProfile.id,
-        isGuest: false,
-      },
-    ];
-    for (const c of linkedCircleContacts.slice(0, 2)) {
-      initial.push({
-        id: `part_${c.profile.id}`,
-        name: c.profile.nombre,
-        profileId: c.profile.id,
-        isGuest: false,
-      });
-    }
-    return initial;
-  });
+  const [participants, setParticipants] = useState<SplitParticipant[]>(() => [
+    {
+      id: selfParticipantId,
+      name: activeProfile.nombre,
+      profileId: activeProfile.id,
+      isGuest: false,
+    },
+  ]);
   const [payerParticipantId, setPayerParticipantId] = useState<string>(selfParticipantId);
   const [guestNameInput, setGuestNameInput] = useState('');
 
@@ -699,7 +688,9 @@ export const ExpenseSplitPage: React.FC = () => {
                   >
                     {selected && <Check className="h-3.5 w-3.5" />}
                     <span>{profile.nombre}</span>
-                    <span className="text-[10px] opacity-70">· {REL_LABELS[link.relationship]}</span>
+                    <span className="text-[10px] opacity-70">
+                      · {link.customLabel?.trim() || REL_LABELS[link.relationship]}
+                    </span>
                   </button>
                 );
               })}

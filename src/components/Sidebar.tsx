@@ -15,7 +15,7 @@ import {
   Moon,
   Database,
   Trash2,
-  Lock,
+  LogOut,
   X,
   Building2,
   ReceiptText,
@@ -23,6 +23,7 @@ import {
 import { NavigationRoute } from '../types/finance';
 import { useFinance } from '../context/FinanceContext';
 import { ProfileAvatar } from './ProfileAvatar';
+import { PWAInstallButton } from './PWAInstallButton';
 
 interface SidebarProps {
   mobileOpen: boolean;
@@ -64,7 +65,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
     db,
     activeProfile,
     toggleTheme,
-    lockApp,
+    signOutCloudSession,
     automationAlerts,
   } = useFinance();
   const hasOverdueAlerts = automationAlerts.some((a) => a.alertBucket === 'overdue');
@@ -145,7 +146,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               KUX
             </span>
             <span className="block text-[10px] font-medium text-zinc-400 dark:text-zinc-500">
-              Finanzas familiares
+              Finanzas personales y compartidas
             </span>
           </div>
         </button>
@@ -181,7 +182,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 {activeProfile.nombre}
               </p>
               <p className="truncate text-[10px] text-zinc-500 dark:text-zinc-400">
-                {activeProfile.grupo} · {activeProfile.rol}
+                Cuenta personal · {activeProfile.rol}
               </p>
             </div>
           </button>
@@ -189,15 +190,17 @@ export const Sidebar: React.FC<SidebarProps> = ({
             type="button"
             onClick={() => {
               onCloseMobile();
-              lockApp();
+              void signOutCloudSession();
             }}
-            title="Cambiar perfil o bloquear"
-            aria-label="Cambiar perfil o bloquear"
-            className="rounded-md p-1.5 text-zinc-500 hover:bg-zinc-200/70 hover:text-zinc-900 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
+            title="Cerrar sesión"
+            aria-label="Cerrar sesión"
+            className="rounded-md p-1.5 text-zinc-500 hover:bg-zinc-200/70 hover:text-rose-600 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-rose-400"
           >
-            <Lock className="h-3.5 w-3.5" />
+            <LogOut className="h-3.5 w-3.5" />
           </button>
         </div>
+
+        <PWAInstallButton onAction={onCloseMobile} />
 
         <button
           type="button"

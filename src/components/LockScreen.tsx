@@ -49,8 +49,7 @@ export const LockScreen: React.FC = () => {
 
   const [mode, setMode] = useState<AuthScreenMode>(() => {
     if (pendingGoogleAuthUser) return 'signup_google_complete';
-    if (supabaseConfigured) return 'login';
-    return rawDb.profiles.length > 0 ? 'login' : 'signup_manual';
+    return 'login';
   });
   const [selectedId, setSelectedId] = useState<string>(
     activeProfile?.id ?? rawDb.profiles[0]?.id ?? ''
@@ -701,7 +700,7 @@ export const LockScreen: React.FC = () => {
                             {prof.nombre}
                           </p>
                           <p className="truncate text-[11px] text-zinc-500 dark:text-zinc-400">
-                            {prof.email || prof.grupo}
+                            {prof.email || 'Cuenta personal'}
                           </p>
                           {prof.linkCode && (
                             <p className="mt-0.5 font-mono text-[10px] text-zinc-400 dark:text-zinc-500 tabular-nums">

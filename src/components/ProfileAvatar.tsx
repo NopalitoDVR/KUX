@@ -85,7 +85,7 @@ export const OwnerTag: React.FC<OwnerTagProps> = ({
   return (
     <span
       className={`inline-flex items-center gap-1.5 text-[11px] font-medium text-zinc-600 dark:text-zinc-400 ${className}`}
-      title={`Titular: ${profile.nombre} (${profile.grupo})`}
+      title={`Titular: ${profile.nombre}`}
     >
       <ProfileAvatar profile={profile} size="xs" />
       <span className="truncate max-w-[110px]">{shortName}</span>

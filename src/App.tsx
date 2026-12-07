@@ -348,8 +348,8 @@ const WorkspaceShell: React.FC = () => {
         </div>
       )}
 
-      {/* Lock / Profile Selection Gate */}
-      {!loading && isLocked && <LockScreen />}
+      {/* Lock / Sign-in Gate (immediate when no active session) */}
+      {isLocked && <LockScreen />}
 
       <Sidebar
         mobileOpen={mobileMenuOpen}
@@ -444,12 +444,12 @@ const WorkspaceShell: React.FC = () => {
               )}
             </button>
 
-            {/* Quick Profile & Lock Button */}
+            {/* Quick Profile & Sign Out Button */}
             <button
               type="button"
               onClick={lockApp}
-              title={`Perfil activo: ${activeProfile.nombre} — Clic para cambiar de cuenta o bloquear`}
-              aria-label="Cambiar de cuenta o bloquear pantalla"
+              title={`Sesión activa: ${activeProfile.nombre} — Clic para cerrar sesión`}
+              aria-label="Cerrar sesión"
               className="inline-flex h-10 sm:h-9 items-center gap-1.5 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#121215] px-2 text-xs font-medium text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition-colors shrink-0"
             >
               <ProfileAvatar profile={activeProfile} size="xs" />

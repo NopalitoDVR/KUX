@@ -15,10 +15,7 @@ import {
 } from '../engine/businessDays';
 import { DEFAULT_CATEGORIES, DEFAULT_EXCHANGE_RATES } from '../utils/format';
 import { generateDeterministicLinkCode, normalizeLinkCode } from '../utils/linkCode';
-import {
-  createDefaultCircleLinks,
-  DEFAULT_PROFILE_IDS,
-} from './demoData';
+import { DEFAULT_PROFILE_IDS } from './demoData';
 
 // KUX storage keys + legacy Finanzas 360 keys for zero-data-loss migration
 const DB_NAME = 'kux_finance_idb';
@@ -204,8 +201,16 @@ function normalizeProfile(raw: Partial<FamilyProfile>, idx: number, theme: 'dark
   const colorTags = ['#10B981', '#F43F5E', '#3B82F6', '#8B5CF6', '#71717A'];
   const id = raw.id || `prof_${Date.now()}_${idx}`;
   const nombre = raw.nombre?.trim() || `Integrante ${idx + 1}`;
+  const validGroups: Array<FamilyProfile['grupo']> = [
+    'Personal',
+    'Pareja',
+    'Familia',
+    'Amigo',
+    'Roomie',
+    'Otro',
+  ];
   const grupo: FamilyProfile['grupo'] =
-    raw.grupo === 'Familia' || raw.grupo === 'Amigo' ? raw.grupo : 'Pareja';
+    raw.grupo && validGroups.includes(raw.grupo) ? raw.grupo : 'Personal';
 
   const linkCode = raw.linkCode?.trim()
     ? normalizeLinkCode(raw.linkCode)
@@ -382,7 +387,7 @@ export function normalizeDatabase(raw: Partial<FinanceDatabase> | null): Finance
 
   const profileIdSet = new Set(profiles.map((p) => p.id));
 
-  let circleLinks: CircleLink[] = Array.isArray(raw.circleLinks)
+  const circleLinks: CircleLink[] = Array.isArray(raw.circleLinks)
     ? raw.circleLinks
         .filter(
           (l) =>
@@ -399,13 +404,10 @@ export function normalizeDatabase(raw: Partial<FinanceDatabase> | null): Finance
             l.relationship === 'partner' || l.relationship === 'family' || l.relationship === 'friend'
               ? l.relationship
               : 'family',
+          customLabel: typeof l.customLabel === 'string' && l.customLabel.trim() ? l.customLabel.trim() : undefined,
           canViewFinances: l.relationship === 'friend' ? false : Boolean(l.canViewFinances),
         }))
     : [];
-
-  if (circleLinks.length === 0 && profiles.length >= 2) {
-    circleLinks = createDefaultCircleLinks(profiles);
-  }
 
   const transferNotices: TransferNotice[] = Array.isArray(raw.transferNotices)
     ? raw.transferNotices.filter(
