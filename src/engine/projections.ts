@@ -12,7 +12,10 @@ import {
   getMexicoCityTodayISO,
   parseISOParts,
 } from './businessDays';
-import { calculateDeferredFinancing } from './installments';
+import {
+  calculateDeferredFinancing,
+  getCreditCardAnnualFeeForMonth,
+} from './installments';
 import { MONTHS_SHORT_ES, round2 } from '../utils/format';
 
 export type ProjectionScenarioId = 'conservative' | 'moderate' | 'aggressive';
@@ -93,6 +96,8 @@ export interface MonthlyProjectionRow {
   gastosEsenciales: number;
   gastosOtrosYRecurrentes: number;
   mensualidadesMSI: number;
+  msiPlansCount: number;
+  anualidadesTarjetas: number;
   pagoDeudaRevolvente: number;
   aportacionesInversion: number;
   vencimientosInversion: number;
@@ -154,6 +159,7 @@ export interface TwelveMonthProjectionResult {
     ingresos: number;
     egresosTotales: number;
     msi: number;
+    anualidadesTarjetas: number;
     deudaRevolvente: number;
     vencimientosInversion: number;
     gastosExtraordinarios: number;
@@ -381,13 +387,25 @@ export function compute12MonthProjectionAndSolvency(
     const gastosEsenciales = round2(rawEssential * expenseMultiplier);
     const gastosOtrosYRecurrentes = round2(rawOtherExpense * expenseMultiplier);
 
-    // Exact MSI / deferred entries due in this calendar month
+    // Exact MSI / deferred / pay-until entries due in this calendar month (sum of all overlapping plans)
     let mensualidadesMSI = 0;
+    let msiPlansCount = 0;
     for (const plan of db.installmentPlans) {
       for (const entry of plan.entries) {
         if (entry.status === 'pending' && entry.dueDate.startsWith(spec.monthKey)) {
           mensualidadesMSI = round2(mensualidadesMSI + entry.amountMXN);
+          msiPlansCount++;
         }
+      }
+    }
+
+    // Credit card annual fees (including IVA) scheduled in this month
+    let anualidadesTarjetas = 0;
+    for (const card of creditCards) {
+      if (card.status !== 'active') continue;
+      const af = getCreditCardAnnualFeeForMonth(card, spec.month);
+      if (af) {
+        anualidadesTarjetas = round2(anualidadesTarjetas + af.totalMXN);
       }
     }
 
@@ -452,6 +470,7 @@ export function compute12MonthProjectionAndSolvency(
         gastosEsenciales -
         gastosOtrosYRecurrentes -
         mensualidadesMSI -
+        anualidadesTarjetas -
         pagoDeudaRevolvente -
         autoInvestments
     );
@@ -469,6 +488,8 @@ export function compute12MonthProjectionAndSolvency(
       gastosEsenciales,
       gastosOtrosYRecurrentes,
       mensualidadesMSI,
+      msiPlansCount,
+      anualidadesTarjetas,
       pagoDeudaRevolvente,
       aportacionesInversion: round2(autoInvestments),
       vencimientosInversion,
@@ -694,6 +715,7 @@ export function compute12MonthProjectionAndSolvency(
           m.gastosEsenciales +
           m.gastosOtrosYRecurrentes +
           m.mensualidadesMSI +
+          m.anualidadesTarjetas +
           m.pagoDeudaRevolvente +
           m.aportacionesInversion +
           m.gastosExtraordinarios +
@@ -702,6 +724,7 @@ export function compute12MonthProjectionAndSolvency(
       )
     ),
     msi: round2(months.reduce((s, m) => s + m.mensualidadesMSI, 0)),
+    anualidadesTarjetas: round2(months.reduce((s, m) => s + m.anualidadesTarjetas, 0)),
     deudaRevolvente: round2(months.reduce((s, m) => s + m.pagoDeudaRevolvente, 0)),
     vencimientosInversion: round2(months.reduce((s, m) => s + m.vencimientosInversion, 0)),
     gastosExtraordinarios: round2(months.reduce((s, m) => s + m.gastosExtraordinarios, 0)),

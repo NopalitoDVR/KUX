@@ -10,6 +10,8 @@ import {
   Gift,
   ChevronDown,
   ChevronUp,
+  CalendarClock,
+  Receipt,
 } from 'lucide-react';
 import {
   Account,
@@ -26,10 +28,25 @@ import {
   InvestmentYieldType,
   LoanAccount,
   LoanPaymentFrequency,
+  PaymentModality,
 } from '../types/finance';
 import { useFinance } from '../context/FinanceContext';
 import { computeAccountBalanceMXN } from '../engine/accounting';
-import { CURRENCIES, formatMXN, formatPct, generateId, getTodayISO, round2 } from '../utils/format';
+import {
+  calculateFeeWithIVA,
+  calculateHistoricalMovementPreview,
+} from '../engine/installments';
+import {
+  addMonthsISO,
+  CURRENCIES,
+  formatDateES,
+  formatMXN,
+  formatPct,
+  generateId,
+  getTodayISO,
+  MONTHS_FULL_ES,
+  round2,
+} from '../utils/format';
 
 interface AccountModalProps {
   open: boolean;
@@ -82,8 +99,19 @@ export const AccountModal: React.FC<AccountModalProps> = ({
   const [rewardAutomationRule, setRewardAutomationRule] =
     useState<CardRewardAutomationRule>('one_time_only');
 
-  // Pre-existing MSI drafts on Credit Cards with initialDebt > 0
+  // Credit Card Annual Fee (Anualidad con IVA configurable 16%)
+  const [annualFeeSectionOpen, setAnnualFeeSectionOpen] = useState(false);
+  const [annualFeeEnabled, setAnnualFeeEnabled] = useState(false);
+  const [annualFeeAmount, setAnnualFeeAmount] = useState('');
+  const [annualFeeIncludeIVA, setAnnualFeeIncludeIVA] = useState(true);
+  const [annualFeeIvaPct, setAnnualFeeIvaPct] = useState('16');
+  const [annualFeeMonth, setAnnualFeeMonth] = useState('1');
+  const [annualFeeDay, setAnnualFeeDay] = useState('');
+
+  // Optional existing/historical movements & active promotions on Credit Cards
   const [initialMsiDrafts, setInitialMsiDrafts] = useState<InitialMsiDraft[]>([]);
+  const [historicalIncludeInBalance, setHistoricalIncludeInBalance] = useState(true);
+  const [expandedBenefitRowIds, setExpandedBenefitRowIds] = useState<Record<string, boolean>>({});
 
   // Revolving Loan fields
   const [loanFrequency, setLoanFrequency] = useState<LoanPaymentFrequency>('monthly');
@@ -116,6 +144,7 @@ export const AccountModal: React.FC<AccountModalProps> = ({
     if (!open) return;
     setError('');
     setInitialMsiDrafts([]);
+    setExpandedBenefitRowIds({});
 
     if (editingAccount) {
       setType(editingAccount.type);
@@ -135,6 +164,7 @@ export const AccountModal: React.FC<AccountModalProps> = ({
         setOrdinaryAnnualRate(String(editingAccount.ordinaryAnnualRate));
         setCat(String(editingAccount.cat));
         setMinPaymentPct(String(editingAccount.minPaymentPct));
+        setHistoricalIncludeInBalance(true);
         const rp = editingAccount.rewardsProgram;
         if (rp && rp.enabled) {
           setRewardsEnabled(true);
@@ -150,6 +180,24 @@ export const AccountModal: React.FC<AccountModalProps> = ({
           setRewardRatePct('2');
           setRewardMonthlyCapMXN('');
           setRewardAutomationRule('one_time_only');
+        }
+        const af = editingAccount.annualFee;
+        if (af && af.enabled) {
+          setAnnualFeeEnabled(true);
+          setAnnualFeeSectionOpen(true);
+          setAnnualFeeAmount(String(af.amountWithoutIVAMXN));
+          setAnnualFeeIncludeIVA(af.includeIVA);
+          setAnnualFeeIvaPct(String(af.ivaPct ?? 16));
+          setAnnualFeeMonth(String(af.chargeMonth || 1));
+          setAnnualFeeDay(af.chargeDay ? String(af.chargeDay) : '');
+        } else {
+          setAnnualFeeEnabled(false);
+          setAnnualFeeSectionOpen(false);
+          setAnnualFeeAmount('');
+          setAnnualFeeIncludeIVA(true);
+          setAnnualFeeIvaPct('16');
+          setAnnualFeeMonth('1');
+          setAnnualFeeDay('');
         }
       } else if (editingAccount.type === 'loan') {
         setInstitution(editingAccount.institution);
@@ -212,6 +260,14 @@ export const AccountModal: React.FC<AccountModalProps> = ({
       setRewardRatePct('2');
       setRewardMonthlyCapMXN('');
       setRewardAutomationRule('one_time_only');
+      setAnnualFeeEnabled(false);
+      setAnnualFeeSectionOpen(false);
+      setAnnualFeeAmount('');
+      setAnnualFeeIncludeIVA(true);
+      setAnnualFeeIvaPct('16');
+      setAnnualFeeMonth('1');
+      setAnnualFeeDay('');
+      setHistoricalIncludeInBalance(true);
       setLoanFrequency('monthly');
       setInitialBalance('0');
       setOpeningDate(getTodayISO());
@@ -259,20 +315,57 @@ export const AccountModal: React.FC<AccountModalProps> = ({
     );
   }, [editingAccount, db.installmentPlans]);
 
-  const draftedMsiRemainingTotalMXN = useMemo(() => {
-    return round2(
-      initialMsiDrafts.reduce((sum, item) => {
-        if (item.amountMXN <= 0 || item.totalMonths <= 0 || item.remainingMonths <= 0) return sum;
-        const rem =
-          item.amountMode === 'total'
-            ? round2((item.amountMXN / item.totalMonths) * item.remainingMonths)
-            : round2(item.amountMXN);
-        return sum + rem;
-      }, 0)
-    );
-  }, [initialMsiDrafts]);
+  const parsedCutoffDay = Math.min(31, Math.max(1, Math.round(Number(cutoffDay) || 15)));
+  const parsedPaymentDueDay = Math.min(31, Math.max(1, Math.round(Number(paymentDueDay) || 5)));
 
-  const totalDeclaredInitialMsiMXN = round2(existingPreMsiTotalMXN + draftedMsiRemainingTotalMXN);
+  const annualFeeBreakdown = useMemo(() => {
+    return calculateFeeWithIVA({
+      feeType: 'fixed',
+      feeValue: Math.max(0, Number(annualFeeAmount) || 0),
+      includeIVA: annualFeeIncludeIVA,
+      ivaPct: Math.max(0, Number(annualFeeIvaPct) || 0),
+    });
+  }, [annualFeeAmount, annualFeeIncludeIVA, annualFeeIvaPct]);
+
+  const historicalPreviews = useMemo(() => {
+    const todayISO = getTodayISO();
+    return initialMsiDrafts.map((row) => ({
+      row,
+      preview: calculateHistoricalMovementPreview(
+        row,
+        { cutoffDay: parsedCutoffDay, paymentDueDay: parsedPaymentDueDay },
+        todayISO
+      ),
+    }));
+  }, [initialMsiDrafts, parsedCutoffDay, parsedPaymentDueDay]);
+
+  const draftedRemainingTotalMXN = useMemo(
+    () =>
+      round2(
+        historicalPreviews.reduce(
+          (sum, item) => sum + (item.preview.valid ? item.preview.remainingBalanceMXN : 0),
+          0
+        )
+      ),
+    [historicalPreviews]
+  );
+
+  const draftedMonthlyTotalMXN = useMemo(
+    () =>
+      round2(
+        historicalPreviews.reduce(
+          (sum, item) =>
+            sum +
+            (item.preview.valid && item.preview.pendingCount > 0 && item.preview.createsPlan
+              ? item.preview.monthlyPaymentMXN
+              : 0),
+          0
+        )
+      ),
+    [historicalPreviews]
+  );
+
+  const totalDeclaredInitialMsiMXN = round2(existingPreMsiTotalMXN + draftedRemainingTotalMXN);
   const resultingRevolvingInitialMXN = Math.max(
     0,
     round2(effectiveInitialDebtMXN - totalDeclaredInitialMsiMXN)
@@ -305,15 +398,29 @@ export const AccountModal: React.FC<AccountModalProps> = ({
   };
 
   const addInitialMsiRow = () => {
+    const today = getTodayISO();
     setInitialMsiDrafts((prev) => [
       ...prev,
       {
         id: generateId('imsi'),
         description: '',
+        merchant: '',
+        purchaseDate: today,
         amountMXN: 0,
-        amountMode: 'remaining',
+        amountMode: 'total',
+        paymentModality: 'msi',
         totalMonths: 12,
-        remainingMonths: 6,
+        remainingMonths: 12,
+        annualInterestRate: 24,
+        feeType: 'pct',
+        feeValue: 6,
+        feeIncludeIVA: true,
+        feeIvaPct: 16,
+        payUntilEnabled: false,
+        payUntilDate: addMonthsISO(today, 3),
+        discountType: 'mxn',
+        discountValue: 0,
+        includeInCardBalance: historicalIncludeInBalance,
       },
     ]);
   };
@@ -362,9 +469,29 @@ export const AccountModal: React.FC<AccountModalProps> = ({
         return;
       }
 
-      const validMsiDrafts = initialMsiDrafts.filter(
-        (d) => d.description.trim() && d.amountMXN > 0 && d.totalMonths >= 1 && d.remainingMonths >= 1
-      );
+      const validMsiDrafts = initialMsiDrafts
+        .filter((d) => d.description.trim() && (Number(d.amountMXN) || 0) > 0)
+        .map((d) => ({
+          ...d,
+          includeInCardBalance: historicalIncludeInBalance,
+        }));
+
+      const annualFeePayload =
+        annualFeeEnabled && annualFeeBreakdown.baseFeeMXN > 0
+          ? {
+              enabled: true,
+              amountWithoutIVAMXN: annualFeeBreakdown.baseFeeMXN,
+              includeIVA: annualFeeIncludeIVA,
+              ivaPct: annualFeeBreakdown.ivaPct,
+              ivaMXN: annualFeeBreakdown.ivaMXN,
+              totalWithIVAMXN: annualFeeBreakdown.totalFeeMXN,
+              chargeMonth: Math.min(12, Math.max(1, Math.round(Number(annualFeeMonth) || 1))),
+              chargeDay:
+                annualFeeDay.trim() !== ''
+                  ? Math.min(31, Math.max(1, Math.round(Number(annualFeeDay) || cut)))
+                  : undefined,
+            }
+          : undefined;
 
       const payload: Omit<CreditAccount, 'id' | 'createdAt'> = {
         type: 'credit',
@@ -394,6 +521,7 @@ export const AccountModal: React.FC<AccountModalProps> = ({
               automationRule: rewardAutomationRule,
             }
           : undefined,
+        annualFee: annualFeePayload,
         status,
         notes: notes.trim(),
       };
@@ -791,172 +919,509 @@ export const AccountModal: React.FC<AccountModalProps> = ({
                 </div>
               </div>
 
-              {/* Desglose de Deuda Inicial con MSI Previos */}
-              {effectiveInitialDebtMXN > 0 && (
-                <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50/70 dark:bg-[#09090B]/70 p-4 space-y-3">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-2">
-                      <Layers className="h-4 w-4 text-emerald-500 shrink-0" />
+              {/* Movimientos / promociones ya existentes en esta tarjeta (opcional) */}
+              <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50/70 dark:bg-[#09090B]/70 p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <Layers className="h-4 w-4 text-emerald-500 shrink-0" />
+                    <div className="min-w-0">
+                      <div className="text-xs font-semibold text-zinc-900 dark:text-zinc-100">
+                        Movimientos / promociones ya existentes en esta tarjeta (opcional)
+                      </div>
+                      <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                        Registra compras previas a MSI, con intereses, con comisión + IVA o “Pagar
+                        hasta…”. KUX calcula automáticamente cuántas cuotas ya pasaron y tu saldo
+                        remanente real.
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={addInitialMsiRow}
+                    className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-2.5 py-1.5 text-xs font-medium text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20 whitespace-nowrap"
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                    Agregar movimiento/promo
+                  </button>
+                </div>
+
+                {initialMsiDrafts.length > 0 && (
+                  <>
+                    {/* Balance integration rule */}
+                    <label className="flex items-start gap-2 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#121215] px-3 py-2 text-[11px] text-zinc-700 dark:text-zinc-300 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={historicalIncludeInBalance}
+                        onChange={(e) => setHistoricalIncludeInBalance(e.target.checked)}
+                        className="mt-0.5 h-3.5 w-3.5 accent-emerald-600"
+                      />
+                      <span>
+                        <strong>Sumar el saldo remanente real a la deuda de la tarjeta</strong>{' '}
+                        (desmárcalo solo si ese saldo pendiente ya está incluido dentro de tu "Deuda
+                        inicial" declarada arriba, para evitar duplicarlo).
+                      </span>
+                    </label>
+
+                    <div className="space-y-3">
+                      {historicalPreviews.map(({ row, preview }, idx) => {
+                        const modality = row.paymentModality ?? 'msi';
+                        const showBenefits = Boolean(expandedBenefitRowIds[row.id]);
+                        return (
+                          <div
+                            key={row.id}
+                            className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#121215] p-3.5 space-y-3"
+                          >
+                            {/* Header Row: Concept + Merchant + Delete */}
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="text-[11px] font-mono font-semibold text-emerald-600 dark:text-emerald-400">
+                                #{idx + 1}
+                              </span>
+                              <input
+                                type="text"
+                                value={row.description}
+                                onChange={(e) =>
+                                  updateInitialMsiRow(row.id, { description: e.target.value })
+                                }
+                                placeholder="Concepto (ej. Laptop MacBook, Seguro auto, Viaje)"
+                                className="flex-1 min-w-[160px] rounded-md border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-[#09090B] px-2.5 py-1.5 text-xs text-zinc-900 dark:text-zinc-100 focus:border-emerald-500 focus:outline-none"
+                              />
+                              <input
+                                type="text"
+                                value={row.merchant ?? ''}
+                                onChange={(e) =>
+                                  updateInitialMsiRow(row.id, { merchant: e.target.value })
+                                }
+                                placeholder="Comercio (opcional)"
+                                className="w-36 rounded-md border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-[#09090B] px-2.5 py-1.5 text-xs text-zinc-900 dark:text-zinc-100 focus:border-emerald-500 focus:outline-none"
+                              />
+                              <button
+                                type="button"
+                                onClick={() => removeInitialMsiRow(row.id)}
+                                aria-label="Quitar movimiento previo"
+                                className="rounded-md p-1.5 text-zinc-400 hover:bg-red-500/10 hover:text-red-500"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                              </button>
+                            </div>
+
+                            {/* Core Row: Purchase Date, Original Amount, Modality, Months */}
+                            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                              <div>
+                                <label className="block text-[11px] text-zinc-500 mb-1">
+                                  Fecha original compra
+                                </label>
+                                <input
+                                  type="date"
+                                  value={row.purchaseDate || getTodayISO()}
+                                  onChange={(e) =>
+                                    updateInitialMsiRow(row.id, { purchaseDate: e.target.value })
+                                  }
+                                  className="w-full rounded-md border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-[#09090B] px-2 py-1.5 font-mono text-xs tabular-nums text-zinc-900 dark:text-zinc-100"
+                                />
+                              </div>
+                              <div>
+                                <label className="block text-[11px] text-zinc-500 mb-1">
+                                  Monto total original ($)
+                                </label>
+                                <input
+                                  type="number"
+                                  step="0.01"
+                                  min="0"
+                                  value={row.amountMXN || ''}
+                                  onChange={(e) =>
+                                    updateInitialMsiRow(row.id, {
+                                      amountMXN: Math.max(0, Number(e.target.value) || 0),
+                                      amountMode: 'total',
+                                    })
+                                  }
+                                  placeholder="0.00"
+                                  className="w-full rounded-md border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-[#09090B] px-2.5 py-1.5 font-mono text-xs tabular-nums text-zinc-900 dark:text-zinc-100"
+                                />
+                              </div>
+                              <div>
+                                <label className="block text-[11px] text-zinc-500 mb-1">
+                                  Modalidad
+                                </label>
+                                <select
+                                  value={modality}
+                                  onChange={(e) =>
+                                    updateInitialMsiRow(row.id, {
+                                      paymentModality: e.target.value as PaymentModality,
+                                    })
+                                  }
+                                  className="w-full rounded-md border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-[#09090B] px-2 py-1.5 text-xs text-zinc-900 dark:text-zinc-100"
+                                >
+                                  <option value="msi">MSI (0%)</option>
+                                  <option value="deferred_interest">Con intereses</option>
+                                  <option value="deferred_fee">Con comisión + IVA</option>
+                                  <option value="one_time">1 exhibición</option>
+                                </select>
+                              </div>
+                              {modality !== 'one_time' ? (
+                                <div>
+                                  <label className="block text-[11px] text-zinc-500 mb-1">
+                                    Plazo (meses)
+                                  </label>
+                                  <input
+                                    type="number"
+                                    min={2}
+                                    max={72}
+                                    value={row.totalMonths}
+                                    onChange={(e) =>
+                                      updateInitialMsiRow(row.id, {
+                                        totalMonths: Math.max(
+                                          2,
+                                          Math.round(Number(e.target.value) || 6)
+                                        ),
+                                      })
+                                    }
+                                    className="w-full rounded-md border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-[#09090B] px-2.5 py-1.5 font-mono text-xs tabular-nums text-zinc-900 dark:text-zinc-100"
+                                  />
+                                </div>
+                              ) : (
+                                <div className="flex items-end pb-1 text-[11px] text-zinc-500">
+                                  Cargo en 1 exhibición
+                                </div>
+                              )}
+                            </div>
+
+                            {/* Quick Term Chips for installments */}
+                            {modality !== 'one_time' && (
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span className="text-[11px] text-zinc-500">Plazos rápidos:</span>
+                                {[3, 6, 9, 12, 18, 24].map((m) => (
+                                  <button
+                                    key={m}
+                                    type="button"
+                                    onClick={() =>
+                                      updateInitialMsiRow(row.id, { totalMonths: m })
+                                    }
+                                    className={`rounded border px-2 py-0.5 font-mono text-[11px] tabular-nums ${
+                                      row.totalMonths === m
+                                        ? 'border-emerald-500 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                                        : 'border-zinc-200 dark:border-zinc-800 text-zinc-600 dark:text-zinc-400'
+                                    }`}
+                                  >
+                                    {m}m
+                                  </button>
+                                ))}
+                              </div>
+                            )}
+
+                            {/* Interest / Commission + IVA parameters */}
+                            {(modality === 'deferred_interest' || modality === 'deferred_fee') && (
+                              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 rounded-lg border border-amber-500/20 bg-amber-500/5 p-2.5 text-xs">
+                                {modality === 'deferred_interest' && (
+                                  <div>
+                                    <label className="block text-[11px] text-zinc-500 mb-1">
+                                      Tasa anual (%)
+                                    </label>
+                                    <input
+                                      type="number"
+                                      step="0.1"
+                                      min="0"
+                                      value={row.annualInterestRate ?? 24}
+                                      onChange={(e) =>
+                                        updateInitialMsiRow(row.id, {
+                                          annualInterestRate: Math.max(
+                                            0,
+                                            Number(e.target.value) || 0
+                                          ),
+                                        })
+                                      }
+                                      className="w-full rounded-md border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#09090B] px-2 py-1 font-mono text-xs tabular-nums"
+                                    />
+                                  </div>
+                                )}
+                                <div>
+                                  <label className="block text-[11px] text-zinc-500 mb-1">
+                                    Comisión sin IVA
+                                  </label>
+                                  <div className="flex items-center gap-1">
+                                    <select
+                                      value={row.feeType ?? 'pct'}
+                                      onChange={(e) =>
+                                        updateInitialMsiRow(row.id, {
+                                          feeType: e.target.value as 'pct' | 'fixed',
+                                        })
+                                      }
+                                      className="rounded-md border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#09090B] px-1.5 py-1 text-xs"
+                                    >
+                                      <option value="pct">%</option>
+                                      <option value="fixed">$</option>
+                                    </select>
+                                    <input
+                                      type="number"
+                                      step="0.1"
+                                      min="0"
+                                      value={row.feeValue ?? 0}
+                                      onChange={(e) =>
+                                        updateInitialMsiRow(row.id, {
+                                          feeValue: Math.max(0, Number(e.target.value) || 0),
+                                        })
+                                      }
+                                      className="w-full rounded-md border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#09090B] px-2 py-1 font-mono text-xs tabular-nums"
+                                    />
+                                  </div>
+                                </div>
+                                <div>
+                                  <label className="block text-[11px] text-zinc-500 mb-1">
+                                    IVA comisión (%)
+                                  </label>
+                                  <div className="flex items-center gap-1.5">
+                                    <label className="flex items-center gap-1 text-[11px] cursor-pointer shrink-0">
+                                      <input
+                                        type="checkbox"
+                                        checked={row.feeIncludeIVA !== false}
+                                        onChange={(e) =>
+                                          updateInitialMsiRow(row.id, {
+                                            feeIncludeIVA: e.target.checked,
+                                          })
+                                        }
+                                        className="h-3.5 w-3.5 accent-emerald-600"
+                                      />
+                                      IVA
+                                    </label>
+                                    <input
+                                      type="number"
+                                      step="0.5"
+                                      min="0"
+                                      max="50"
+                                      disabled={row.feeIncludeIVA === false}
+                                      value={row.feeIvaPct ?? 16}
+                                      onChange={(e) =>
+                                        updateInitialMsiRow(row.id, {
+                                          feeIvaPct: Math.max(0, Number(e.target.value) || 0),
+                                        })
+                                      }
+                                      className="w-full rounded-md border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#09090B] px-2 py-1 font-mono text-xs tabular-nums disabled:opacity-50"
+                                    />
+                                  </div>
+                                </div>
+                                {preview.feeBreakdown.baseFeeMXN > 0 && (
+                                  <div className="sm:col-span-3 flex flex-wrap items-center gap-3 text-[11px] font-mono tabular-nums pt-1 border-t border-amber-500/20">
+                                    <span className="text-zinc-500">
+                                      Comisión s/IVA:{' '}
+                                      <strong className="text-zinc-900 dark:text-zinc-100">
+                                        {formatMXN(preview.feeBreakdown.baseFeeMXN)}
+                                      </strong>
+                                    </span>
+                                    <span className="text-amber-600 dark:text-amber-400">
+                                      + IVA ({preview.feeBreakdown.ivaPct}%):{' '}
+                                      <strong>{formatMXN(preview.feeBreakdown.ivaMXN)}</strong>
+                                    </span>
+                                    <span className="text-amber-700 dark:text-amber-300">
+                                      = Total c/IVA:{' '}
+                                      <strong>{formatMXN(preview.feeBreakdown.totalFeeMXN)}</strong>
+                                    </span>
+                                  </div>
+                                )}
+                              </div>
+                            )}
+
+                            {/* Combinable "Pagar hasta..." + Optional Benefits Toggle */}
+                            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <label className="inline-flex items-center gap-1.5 text-[11px] font-medium text-zinc-700 dark:text-zinc-300 cursor-pointer">
+                                  <input
+                                    type="checkbox"
+                                    checked={Boolean(row.payUntilEnabled)}
+                                    onChange={(e) =>
+                                      updateInitialMsiRow(row.id, {
+                                        payUntilEnabled: e.target.checked,
+                                        payUntilDate:
+                                          row.payUntilDate ||
+                                          addMonthsISO(row.purchaseDate || getTodayISO(), 3),
+                                      })
+                                    }
+                                    className="h-3.5 w-3.5 accent-emerald-600"
+                                  />
+                                  <CalendarClock className="h-3.5 w-3.5 text-emerald-500" />
+                                  <span>Pagar hasta…</span>
+                                </label>
+                                {row.payUntilEnabled && (
+                                  <input
+                                    type="date"
+                                    value={row.payUntilDate || ''}
+                                    onChange={(e) =>
+                                      updateInitialMsiRow(row.id, { payUntilDate: e.target.value })
+                                    }
+                                    className="rounded-md border border-emerald-500/40 bg-emerald-500/5 px-2 py-1 font-mono text-[11px] tabular-nums text-zinc-900 dark:text-zinc-100"
+                                  />
+                                )}
+                              </div>
+
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setExpandedBenefitRowIds((prev) => ({
+                                    ...prev,
+                                    [row.id]: !prev[row.id],
+                                  }))
+                                }
+                                className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-600 dark:text-emerald-400 hover:underline"
+                              >
+                                <Gift className="h-3 w-3" />
+                                {showBenefits ? 'Ocultar beneficios' : 'Beneficios acumulables'}
+                              </button>
+                            </div>
+
+                            {showBenefits && (
+                              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-[#09090B] p-2.5 text-xs">
+                                <div>
+                                  <label className="block text-[11px] text-zinc-500 mb-1">
+                                    Bonificación (%)
+                                  </label>
+                                  <input
+                                    type="number"
+                                    step="0.5"
+                                    min="0"
+                                    value={row.bankBonusPct ?? ''}
+                                    onChange={(e) =>
+                                      updateInitialMsiRow(row.id, {
+                                        bankBonusPct: Math.max(0, Number(e.target.value) || 0),
+                                      })
+                                    }
+                                    placeholder="0"
+                                    className="w-full rounded border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#121215] px-2 py-1 font-mono text-xs tabular-nums"
+                                  />
+                                </div>
+                                <div>
+                                  <label className="block text-[11px] text-zinc-500 mb-1">
+                                    Cashback (%)
+                                  </label>
+                                  <input
+                                    type="number"
+                                    step="0.5"
+                                    min="0"
+                                    value={row.cashbackPct ?? ''}
+                                    onChange={(e) =>
+                                      updateInitialMsiRow(row.id, {
+                                        cashbackPct: Math.max(0, Number(e.target.value) || 0),
+                                      })
+                                    }
+                                    placeholder="0"
+                                    className="w-full rounded border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#121215] px-2 py-1 font-mono text-xs tabular-nums"
+                                  />
+                                </div>
+                                <div>
+                                  <label className="block text-[11px] text-zinc-500 mb-1">
+                                    Descuento ($)
+                                  </label>
+                                  <input
+                                    type="number"
+                                    step="1"
+                                    min="0"
+                                    value={row.discountValue ?? ''}
+                                    onChange={(e) =>
+                                      updateInitialMsiRow(row.id, {
+                                        discountType: 'mxn',
+                                        discountValue: Math.max(0, Number(e.target.value) || 0),
+                                      })
+                                    }
+                                    placeholder="0"
+                                    className="w-full rounded border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#121215] px-2 py-1 font-mono text-xs tabular-nums"
+                                  />
+                                </div>
+                                <div>
+                                  <label className="block text-[11px] text-zinc-500 mb-1">
+                                    Puntos ganados
+                                  </label>
+                                  <input
+                                    type="number"
+                                    step="1"
+                                    min="0"
+                                    value={row.pointsEarned ?? ''}
+                                    onChange={(e) =>
+                                      updateInitialMsiRow(row.id, {
+                                        pointsEarned: Math.max(
+                                          0,
+                                          Math.round(Number(e.target.value) || 0)
+                                        ),
+                                      })
+                                    }
+                                    placeholder="0"
+                                    className="w-full rounded border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#121215] px-2 py-1 font-mono text-xs tabular-nums"
+                                  />
+                                </div>
+                              </div>
+                            )}
+
+                            {/* Live Auto-Calculation Readout for this row */}
+                            {preview.valid && (
+                              <div className="rounded-lg border border-emerald-500/20 bg-emerald-500/5 px-3 py-2 grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px]">
+                                <div>
+                                  <span className="text-zinc-500 block">Avance automático</span>
+                                  <span className="font-mono font-semibold tabular-nums text-zinc-900 dark:text-zinc-100">
+                                    {preview.paidCount} pagada(s) · {preview.pendingCount}{' '}
+                                    restante(s)
+                                  </span>
+                                </div>
+                                <div>
+                                  <span className="text-zinc-500 block">Mensualidad</span>
+                                  <span className="font-mono font-semibold tabular-nums text-zinc-900 dark:text-zinc-100">
+                                    {formatMXN(preview.monthlyPaymentMXN)}
+                                  </span>
+                                </div>
+                                <div>
+                                  <span className="text-zinc-500 block">Saldo remanente real</span>
+                                  <span className="font-mono font-bold tabular-nums text-emerald-600 dark:text-emerald-400">
+                                    {formatMXN(preview.remainingBalanceMXN)}
+                                  </span>
+                                </div>
+                                <div>
+                                  <span className="text-zinc-500 block">Vigencia cuotas</span>
+                                  <span className="font-mono tabular-nums text-zinc-700 dark:text-zinc-300">
+                                    {formatDateES(preview.firstChargeDate)} →{' '}
+                                    {formatDateES(preview.lastChargeDate)}
+                                  </span>
+                                </div>
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+
+                    {/* Combined Summary Strip */}
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-2 border-t border-zinc-200 dark:border-zinc-800 text-xs">
                       <div>
-                        <div className="text-xs font-semibold text-zinc-900 dark:text-zinc-100">
-                          Desglose de deuda inicial: MSI previos vs saldo revolvente
-                        </div>
-                        <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
-                          Captura compras a MSI que ya traías antes de usar KUX. Se crearán en MSI y
-                          Promociones sin duplicar tu deuda total.
-                        </p>
+                        <span className="text-zinc-500 block">Movimientos / promos</span>
+                        <span className="font-mono font-semibold tabular-nums text-zinc-900 dark:text-zinc-100">
+                          {historicalPreviews.filter((x) => x.preview.valid).length}
+                        </span>
+                      </div>
+                      <div>
+                        <span className="text-zinc-500 block">Mensualidad acumulada</span>
+                        <span className="font-mono font-semibold tabular-nums text-indigo-600 dark:text-indigo-400">
+                          {formatMXN(draftedMonthlyTotalMXN)}/mes
+                        </span>
+                      </div>
+                      <div>
+                        <span className="text-zinc-500 block">Saldo remanente total</span>
+                        <span className="font-mono font-semibold tabular-nums text-emerald-600 dark:text-emerald-400">
+                          {formatMXN(draftedRemainingTotalMXN)}
+                        </span>
+                      </div>
+                      <div>
+                        <span className="text-zinc-500 block">
+                          {historicalIncludeInBalance ? 'Deuda estimada tarjeta' : 'Saldo revolvente'}
+                        </span>
+                        <span className="font-mono font-semibold tabular-nums text-amber-600 dark:text-amber-400">
+                          {historicalIncludeInBalance
+                            ? formatMXN(
+                                round2(
+                                  (calculatedBalance ?? effectiveInitialDebtMXN) +
+                                    draftedRemainingTotalMXN
+                                )
+                              )
+                            : formatMXN(resultingRevolvingInitialMXN)}
+                        </span>
                       </div>
                     </div>
-                    <button
-                      type="button"
-                      onClick={addInitialMsiRow}
-                      className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-2.5 py-1.5 text-xs font-medium text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20 whitespace-nowrap"
-                    >
-                      <Plus className="h-3.5 w-3.5" />
-                      Agregar compras previas a MSI
-                    </button>
-                  </div>
-
-                  {initialMsiDrafts.length > 0 && (
-                    <div className="space-y-2.5">
-                      {initialMsiDrafts.map((row) => (
-                        <div
-                          key={row.id}
-                          className="rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#121215] p-3 space-y-2.5"
-                        >
-                          <div className="flex items-center justify-between gap-2">
-                            <input
-                              type="text"
-                              value={row.description}
-                              onChange={(e) =>
-                                updateInitialMsiRow(row.id, { description: e.target.value })
-                              }
-                              placeholder="Concepto (ej. Laptop, Seguro auto, Refrigerador)"
-                              className="flex-1 rounded-md border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-[#09090B] px-2.5 py-1.5 text-xs text-zinc-900 dark:text-zinc-100 focus:border-emerald-500 focus:outline-none"
-                            />
-                            <button
-                              type="button"
-                              onClick={() => removeInitialMsiRow(row.id)}
-                              aria-label="Quitar MSI previo"
-                              className="rounded-md p-1.5 text-zinc-400 hover:bg-red-500/10 hover:text-red-500"
-                            >
-                              <Trash2 className="h-3.5 w-3.5" />
-                            </button>
-                          </div>
-
-                          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-                            <div>
-                              <label className="block text-[11px] text-zinc-500 mb-1">
-                                Tipo de monto
-                              </label>
-                              <select
-                                value={row.amountMode ?? 'remaining'}
-                                onChange={(e) =>
-                                  updateInitialMsiRow(row.id, {
-                                    amountMode: e.target.value as 'remaining' | 'total',
-                                  })
-                                }
-                                className="w-full rounded-md border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-[#09090B] px-2 py-1.5 text-xs text-zinc-900 dark:text-zinc-100"
-                              >
-                                <option value="remaining">Saldo pendiente</option>
-                                <option value="total">Monto total original</option>
-                              </select>
-                            </div>
-                            <div>
-                              <label className="block text-[11px] text-zinc-500 mb-1">
-                                {row.amountMode === 'total'
-                                  ? 'Monto total (MXN)'
-                                  : 'Saldo pendiente (MXN)'}
-                              </label>
-                              <input
-                                type="number"
-                                step="0.01"
-                                min="0"
-                                value={row.amountMXN || ''}
-                                onChange={(e) =>
-                                  updateInitialMsiRow(row.id, {
-                                    amountMXN: Math.max(0, Number(e.target.value) || 0),
-                                  })
-                                }
-                                placeholder="0.00"
-                                className="w-full rounded-md border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-[#09090B] px-2.5 py-1.5 font-mono text-xs tabular-nums text-zinc-900 dark:text-zinc-100"
-                              />
-                            </div>
-                            <div>
-                              <label className="block text-[11px] text-zinc-500 mb-1">
-                                Mensualidades totales
-                              </label>
-                              <input
-                                type="number"
-                                min={1}
-                                max={60}
-                                value={row.totalMonths}
-                                onChange={(e) =>
-                                  updateInitialMsiRow(row.id, {
-                                    totalMonths: Math.max(1, Math.round(Number(e.target.value) || 1)),
-                                  })
-                                }
-                                className="w-full rounded-md border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-[#09090B] px-2.5 py-1.5 font-mono text-xs tabular-nums text-zinc-900 dark:text-zinc-100"
-                              />
-                            </div>
-                            <div>
-                              <label className="block text-[11px] text-zinc-500 mb-1">
-                                Restantes
-                              </label>
-                              <input
-                                type="number"
-                                min={1}
-                                max={row.totalMonths}
-                                value={row.remainingMonths}
-                                onChange={(e) =>
-                                  updateInitialMsiRow(row.id, {
-                                    remainingMonths: Math.max(
-                                      1,
-                                      Math.min(
-                                        row.totalMonths,
-                                        Math.round(Number(e.target.value) || 1)
-                                      )
-                                    ),
-                                  })
-                                }
-                                className="w-full rounded-md border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-[#09090B] px-2.5 py-1.5 font-mono text-xs tabular-nums text-zinc-900 dark:text-zinc-100"
-                              />
-                            </div>
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-
-                  {/* Live Separation Readout */}
-                  <div className="grid grid-cols-3 gap-2 pt-2 border-t border-zinc-200 dark:border-zinc-800 text-xs">
-                    <div>
-                      <span className="text-zinc-500 block">Deuda inicial total</span>
-                      <span className="font-mono font-semibold tabular-nums text-zinc-900 dark:text-zinc-100">
-                        {formatMXN(effectiveInitialDebtMXN)}
-                      </span>
-                    </div>
-                    <div>
-                      <span className="text-zinc-500 block">MSI previos</span>
-                      <span className="font-mono font-semibold tabular-nums text-indigo-600 dark:text-indigo-400">
-                        {formatMXN(totalDeclaredInitialMsiMXN)}
-                      </span>
-                    </div>
-                    <div>
-                      <span className="text-zinc-500 block">Saldo revolvente</span>
-                      <span className="font-mono font-semibold tabular-nums text-amber-600 dark:text-amber-400">
-                        {formatMXN(resultingRevolvingInitialMXN)}
-                      </span>
-                    </div>
-                  </div>
-                  {totalDeclaredInitialMsiMXN > effectiveInitialDebtMXN && (
-                    <p className="text-[11px] text-amber-600 dark:text-amber-400">
-                      Nota: Los MSI previos superan la deuda inicial declarada; KUX nunca duplicará
-                      la deuda total y ajustará el revolvente en $0.00.
-                    </p>
-                  )}
-                </div>
-              )}
+                  </>
+                )}
+              </div>
 
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
                 <div>
@@ -1155,6 +1620,173 @@ export const AccountModal: React.FC<AccountModalProps> = ({
                             </option>
                           </select>
                         </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              {/* Anualidad de la tarjeta (con cálculo automático de IVA 16%) */}
+              <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50/70 dark:bg-[#09090B]/70 overflow-hidden">
+                <button
+                  type="button"
+                  onClick={() => setAnnualFeeSectionOpen((prev) => !prev)}
+                  className="flex w-full items-center justify-between gap-3 px-4 py-3 text-left hover:bg-zinc-100/70 dark:hover:bg-zinc-900/50 transition-colors"
+                >
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <Receipt className="h-4 w-4 text-amber-500 shrink-0" />
+                    <div className="min-w-0">
+                      <div className="text-xs font-semibold text-zinc-900 dark:text-zinc-100">
+                        Anualidad de tarjeta (con IVA)
+                      </div>
+                      <p className="text-[11px] text-zinc-500 dark:text-zinc-400 truncate">
+                        {annualFeeEnabled && annualFeeBreakdown.baseFeeMXN > 0
+                          ? `Activa · ${formatMXN(annualFeeBreakdown.totalFeeMXN)} con IVA · Cobro en ${
+                              MONTHS_FULL_ES[Math.max(0, Math.min(11, Number(annualFeeMonth) - 1))]
+                            }`
+                          : 'Opcional · Registra el cobro anual con IVA (16%) para calendario y proyecciones'}
+                      </p>
+                    </div>
+                  </div>
+                  {annualFeeSectionOpen ? (
+                    <ChevronUp className="h-4 w-4 text-zinc-400 shrink-0" />
+                  ) : (
+                    <ChevronDown className="h-4 w-4 text-zinc-400 shrink-0" />
+                  )}
+                </button>
+
+                {annualFeeSectionOpen && (
+                  <div className="border-t border-zinc-200 dark:border-zinc-800 px-4 py-3.5 space-y-3.5">
+                    <div className="flex items-center justify-between gap-4">
+                      <div className="min-w-0">
+                        <div className="text-xs font-semibold text-zinc-900 dark:text-zinc-100">
+                          ¿Esta tarjeta cobra anualidad?
+                        </div>
+                        <p className="mt-0.5 text-[11px] text-zinc-500 dark:text-zinc-400">
+                          Ingresa el importe sin IVA; KUX calcula el IVA (16% editable) y lo integra
+                          en el calendario y proyecciones anuales.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={annualFeeEnabled}
+                        aria-label="¿Esta tarjeta cobra anualidad?"
+                        onClick={() => setAnnualFeeEnabled((prev) => !prev)}
+                        className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full border-2 border-transparent transition-colors focus:outline-none focus:ring-2 focus:ring-emerald-500/40 ${
+                          annualFeeEnabled ? 'bg-emerald-600' : 'bg-zinc-300 dark:bg-zinc-700'
+                        }`}
+                      >
+                        <span
+                          aria-hidden="true"
+                          className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow-sm transition-transform ${
+                            annualFeeEnabled ? 'translate-x-5' : 'translate-x-0'
+                          }`}
+                        />
+                      </button>
+                    </div>
+
+                    {annualFeeEnabled && (
+                      <div className="space-y-3 pt-2 border-t border-zinc-200/80 dark:border-zinc-800/80">
+                        <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
+                          <div>
+                            <label className="block text-xs font-medium text-zinc-700 dark:text-zinc-300 mb-1">
+                              Anualidad sin IVA ($)
+                            </label>
+                            <input
+                              type="number"
+                              step="0.01"
+                              min="0"
+                              value={annualFeeAmount}
+                              onChange={(e) => setAnnualFeeAmount(e.target.value)}
+                              placeholder="Ej. 1500"
+                              className="w-full rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#121215] px-3 py-2 font-mono text-sm tabular-nums text-zinc-900 dark:text-zinc-100 focus:border-emerald-500 focus:outline-none"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-xs font-medium text-zinc-700 dark:text-zinc-300 mb-1">
+                              Mes de cobro
+                            </label>
+                            <select
+                              value={annualFeeMonth}
+                              onChange={(e) => setAnnualFeeMonth(e.target.value)}
+                              className="w-full rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#121215] px-2.5 py-2 text-xs text-zinc-900 dark:text-zinc-100 focus:border-emerald-500 focus:outline-none"
+                            >
+                              {MONTHS_FULL_ES.map((mName, idx) => (
+                                <option key={mName} value={String(idx + 1)}>
+                                  {mName}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                          <div>
+                            <label className="block text-xs font-medium text-zinc-700 dark:text-zinc-300 mb-1">
+                              Día de cobro (opc.)
+                            </label>
+                            <input
+                              type="number"
+                              min={1}
+                              max={31}
+                              value={annualFeeDay}
+                              onChange={(e) => setAnnualFeeDay(e.target.value)}
+                              placeholder={`Corte (${cutoffDay || 15})`}
+                              className="w-full rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#121215] px-3 py-2 font-mono text-sm tabular-nums text-zinc-900 dark:text-zinc-100 focus:border-emerald-500 focus:outline-none"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-xs font-medium text-zinc-700 dark:text-zinc-300 mb-1">
+                              Aplica IVA (%)
+                            </label>
+                            <div className="flex items-center gap-1.5">
+                              <label className="flex items-center gap-1.5 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#121215] px-2 py-2 text-xs cursor-pointer shrink-0">
+                                <input
+                                  type="checkbox"
+                                  checked={annualFeeIncludeIVA}
+                                  onChange={(e) => setAnnualFeeIncludeIVA(e.target.checked)}
+                                  className="h-3.5 w-3.5 accent-emerald-600"
+                                />
+                                <span>IVA</span>
+                              </label>
+                              <input
+                                type="number"
+                                step="0.5"
+                                min="0"
+                                max="50"
+                                disabled={!annualFeeIncludeIVA}
+                                value={annualFeeIvaPct}
+                                onChange={(e) => setAnnualFeeIvaPct(e.target.value)}
+                                className="w-full rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#121215] px-2 py-2 font-mono text-xs tabular-nums disabled:opacity-50"
+                              />
+                            </div>
+                          </div>
+                        </div>
+
+                        {annualFeeBreakdown.baseFeeMXN > 0 && (
+                          <div className="grid grid-cols-3 gap-2 rounded-lg border border-amber-500/25 bg-amber-500/5 px-3 py-2.5 text-xs">
+                            <div>
+                              <span className="text-[11px] text-zinc-500 block">
+                                Anualidad sin IVA
+                              </span>
+                              <span className="font-mono font-semibold tabular-nums text-zinc-900 dark:text-zinc-100">
+                                {formatMXN(annualFeeBreakdown.baseFeeMXN)}
+                              </span>
+                            </div>
+                            <div>
+                              <span className="text-[11px] text-zinc-500 block">
+                                IVA ({annualFeeBreakdown.ivaPct}%)
+                              </span>
+                              <span className="font-mono font-semibold tabular-nums text-amber-600 dark:text-amber-400">
+                                +{formatMXN(annualFeeBreakdown.ivaMXN)}
+                              </span>
+                            </div>
+                            <div>
+                              <span className="text-[11px] text-zinc-500 block">Total con IVA</span>
+                              <span className="font-mono font-bold tabular-nums text-amber-700 dark:text-amber-300">
+                                {formatMXN(annualFeeBreakdown.totalFeeMXN)}
+                              </span>
+                            </div>
+                          </div>
+                        )}
                       </div>
                     )}
                   </div>

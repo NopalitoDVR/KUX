@@ -33,7 +33,8 @@ import {
   ScenarioConfig,
   SimulatedExtraordinaryExpense,
 } from '../engine/projections';
-import { formatMXN, formatPct, generateId, round2 } from '../utils/format';
+import { computeMonthlyStackedInstallments } from '../engine/installments';
+import { formatDateES, formatMXN, formatPct, generateId, round2 } from '../utils/format';
 
 type ActiveTab = 'solvency' | 'cashflow12m' | 'patrimony';
 type QuickQuestionId = 'can_afford' | 'how_much_safe' | 'income_drop' | 'extra_expense' | null;
@@ -274,7 +275,7 @@ export const ProjectionsPage: React.FC = () => {
         gastosYCompromisos: round2(
           m.gastosEsenciales + m.gastosOtrosYRecurrentes + m.aportacionesInversion
         ),
-        msiYDeuda: round2(m.mensualidadesMSI + m.pagoDeudaRevolvente),
+        msiYDeuda: round2(m.mensualidadesMSI + m.pagoDeudaRevolvente + m.anualidadesTarjetas),
         simulados: round2(m.gastosExtraordinarios + m.nuevaDeudaMensual),
         flujoNeto: m.flujoNetoSimulado,
         liquidezBase: m.liquidezBase,
@@ -282,6 +283,16 @@ export const ProjectionsPage: React.FC = () => {
       })),
     [months]
   );
+
+  const stacked12mBuckets = useMemo(() => {
+    const firstKey = months[0]?.monthKey;
+    const lastKey = months[months.length - 1]?.monthKey;
+    if (!firstKey || !lastKey) return [];
+    return computeMonthlyStackedInstallments(db.installmentPlans, db.accounts, {
+      onlyPending: true,
+      fromMonthKey: firstKey,
+    }).filter((b) => b.monthKey <= lastKey);
+  }, [db.installmentPlans, db.accounts, months]);
 
   return (
     <div className="space-y-6">
@@ -923,12 +934,17 @@ export const ProjectionsPage: React.FC = () => {
               </div>
             </div>
             <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#121215] p-4">
-              <div className="text-xs text-zinc-500">Carga MSI + Revolvente 12m</div>
+              <div className="text-xs text-zinc-500">MSI + Rev. + Anualidades 12m</div>
               <div className="mt-1 font-mono text-lg font-semibold tabular-nums text-indigo-600 dark:text-indigo-400">
-                {formatMXN(round2(totals12m.msi + totals12m.deudaRevolvente))}
+                {formatMXN(
+                  round2(totals12m.msi + totals12m.deudaRevolvente + totals12m.anualidadesTarjetas)
+                )}
               </div>
               <div className="mt-0.5 text-[11px] text-zinc-500">
                 MSI {formatMXN(totals12m.msi, true)} · Rev. {formatMXN(totals12m.deudaRevolvente, true)}
+                {totals12m.anualidadesTarjetas > 0
+                  ? ` · Anual. ${formatMXN(totals12m.anualidadesTarjetas, true)}`
+                  : ''}
               </div>
             </div>
             <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#121215] p-4">
@@ -1151,7 +1167,8 @@ export const ProjectionsPage: React.FC = () => {
                   <th className="px-4 py-3 font-medium text-right">Ingresos</th>
                   <th className="px-4 py-3 font-medium text-right">Venc. Inv.</th>
                   <th className="px-4 py-3 font-medium text-right">Gastos / Auto</th>
-                  <th className="px-4 py-3 font-medium text-right">MSI</th>
+                  <th className="px-4 py-3 font-medium text-right">MSI / Promos</th>
+                  <th className="px-4 py-3 font-medium text-right">Anualidades</th>
                   <th className="px-4 py-3 font-medium text-right">Revolvente</th>
                   <th className="px-4 py-3 font-medium text-right">Extraord.</th>
                   <th className="px-4 py-3 font-medium text-right">Nueva deuda</th>
@@ -1177,7 +1194,21 @@ export const ProjectionsPage: React.FC = () => {
                       )}
                     </td>
                     <td className="px-4 py-2.5 text-right font-mono tabular-nums text-indigo-600 dark:text-indigo-400">
-                      {m.mensualidadesMSI > 0 ? formatMXN(m.mensualidadesMSI) : '—'}
+                      {m.mensualidadesMSI > 0 ? (
+                        <div>
+                          <div>{formatMXN(m.mensualidadesMSI)}</div>
+                          {m.msiPlansCount > 0 && (
+                            <div className="font-sans text-[10px] text-zinc-500">
+                              {m.msiPlansCount} {m.msiPlansCount === 1 ? 'plan' : 'planes'}
+                            </div>
+                          )}
+                        </div>
+                      ) : (
+                        '—'
+                      )}
+                    </td>
+                    <td className="px-4 py-2.5 text-right font-mono tabular-nums text-rose-600 dark:text-rose-400">
+                      {m.anualidadesTarjetas > 0 ? formatMXN(m.anualidadesTarjetas) : '—'}
                     </td>
                     <td className="px-4 py-2.5 text-right font-mono tabular-nums text-zinc-600 dark:text-zinc-400">
                       {m.pagoDeudaRevolvente > 0 ? formatMXN(m.pagoDeudaRevolvente) : '—'}
@@ -1212,6 +1243,60 @@ export const ProjectionsPage: React.FC = () => {
               </tbody>
             </table>
           </div>
+
+          {/* Stacked Overlapping Plans Breakdown across the 12-Month Window */}
+          {stacked12mBuckets.length > 0 && (
+            <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#121215] p-5 space-y-3">
+              <div>
+                <h3 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+                  Desglose de empalme de planes y promociones (próximos 12 meses)
+                </h3>
+                <p className="text-xs text-zinc-500">
+                  Muestra cada compra a plazos o promoción diferida que coincide en cada mes y el
+                  total acumulado a pagar
+                </p>
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                {stacked12mBuckets.map((bucket) => (
+                  <div
+                    key={bucket.monthKey}
+                    className="rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50/70 dark:bg-[#09090B]/60 p-3.5 space-y-2"
+                  >
+                    <div className="flex items-center justify-between gap-2 pb-1.5 border-b border-zinc-200/70 dark:border-zinc-800/70">
+                      <span className="text-xs font-semibold text-zinc-900 dark:text-zinc-100">
+                        {bucket.monthFullLabel}{' '}
+                        <span className="font-normal text-zinc-500">
+                          ({bucket.plansCount} {bucket.plansCount === 1 ? 'plan' : 'planes'})
+                        </span>
+                      </span>
+                      <span className="font-mono text-xs font-semibold tabular-nums text-indigo-600 dark:text-indigo-400">
+                        {formatMXN(bucket.pendingAmountMXN)}
+                      </span>
+                    </div>
+                    <div className="space-y-1">
+                      {bucket.items.map((item) => (
+                        <div
+                          key={`${bucket.monthKey}_${item.planId}_${item.installmentNumber}`}
+                          className="flex items-center justify-between gap-2 text-[11px]"
+                        >
+                          <div className="min-w-0 truncate text-zinc-700 dark:text-zinc-300">
+                            {item.description}{' '}
+                            <span className="text-zinc-500">
+                              ({item.cardName} · {item.installmentNumber}/{item.totalMonths} ·{' '}
+                              {formatDateES(item.dueDate)})
+                            </span>
+                          </div>
+                          <span className="font-mono font-medium tabular-nums text-zinc-900 dark:text-zinc-100 shrink-0">
+                            {formatMXN(item.amountMXN)}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
         </div>
       )}
 

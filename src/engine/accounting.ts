@@ -440,7 +440,11 @@ export function computeAccountBalanceMXN(
     switch (tx.type) {
       case 'expense':
         if (tx.accountId === account.id) {
-          debt = round2(debt + getEffectiveExpenseChargeMXN(tx));
+          const charge =
+            tx.historicalBalanceImpactMXN !== undefined
+              ? tx.historicalBalanceImpactMXN
+              : getEffectiveExpenseChargeMXN(tx);
+          debt = round2(debt + charge);
           // Officially credited bank bonus/cashback toggled ON deducts from card debt directly
           if (
             account.type === 'credit' &&

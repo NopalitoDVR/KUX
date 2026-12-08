@@ -25,7 +25,10 @@ import {
   PromotionVerificationStatus,
 } from '../types/finance';
 import { useFinance } from '../context/FinanceContext';
-import { getInstallmentPlanStats } from '../engine/installments';
+import {
+  computeMonthlyStackedInstallments,
+  getInstallmentPlanStats,
+} from '../engine/installments';
 import { computeCreditCardSummary } from '../engine/creditCard';
 import {
   computePromotionReconciliation,
@@ -83,7 +86,11 @@ export const InstallmentsPage: React.FC<InstallmentsPageProps> = ({ onNewExpense
   const [expandedPlanId, setExpandedPlanId] = useState<string | null>(
     db.installmentPlans[0]?.id ?? null
   );
-  const [kindFilter, setKindFilter] = useState<'all' | 'msi' | 'deferred_fee' | 'deferred_interest'>('all');
+  const [kindFilter, setKindFilter] = useState<
+    'all' | 'msi' | 'deferred_fee' | 'deferred_interest' | 'one_time_deferred'
+  >('all');
+  const [cardFilter, setCardFilter] = useState<string>('all');
+  const [expandedMonthKey, setExpandedMonthKey] = useState<string | null>(null);
   const [catalogStatusFilter, setCatalogStatusFilter] = useState<'all' | 'active' | 'expired'>(
     'all'
   );
@@ -137,11 +144,26 @@ export const InstallmentsPage: React.FC<InstallmentsPageProps> = ({ onNewExpense
     [creditCards, db.transactions, db.installmentPlans]
   );
 
+  const filteredRawPlans = useMemo(() => {
+    return db.installmentPlans.filter(
+      (p) =>
+        (kindFilter === 'all' || p.kind === kindFilter) &&
+        (cardFilter === 'all' || p.accountId === cardFilter)
+    );
+  }, [db.installmentPlans, kindFilter, cardFilter]);
+
   const plans = useMemo(() => {
-    return db.installmentPlans
-      .filter((p) => kindFilter === 'all' || p.kind === kindFilter)
-      .map((plan) => ({ plan, stats: getInstallmentPlanStats(plan) }));
-  }, [db.installmentPlans, kindFilter]);
+    return filteredRawPlans.map((plan) => ({ plan, stats: getInstallmentPlanStats(plan) }));
+  }, [filteredRawPlans]);
+
+  const stackedMonthlySchedule = useMemo(() => {
+    const fromMonthKey = todayISO.slice(0, 7);
+    return computeMonthlyStackedInstallments(filteredRawPlans, db.accounts, {
+      onlyPending: true,
+      fromMonthKey,
+      maxMonths: 18,
+    });
+  }, [filteredRawPlans, db.accounts, todayISO]);
 
   const reconciliationRows = useMemo(() => {
     return db.transactions
@@ -459,29 +481,150 @@ export const InstallmentsPage: React.FC<InstallmentsPageProps> = ({ onNewExpense
       {/* ================================================================= */}
       {activeTab === 'msi' && (
         <div className="space-y-4">
-          <div className="flex flex-wrap items-center gap-1 rounded-lg bg-zinc-100 dark:bg-[#121215] p-1 border border-zinc-200 dark:border-zinc-800 w-fit">
-            {(
-              [
-                { id: 'all', label: 'Todos los planes' },
-                { id: 'msi', label: 'Meses sin intereses' },
-                { id: 'deferred_fee', label: 'Diferidos con comisión' },
-                { id: 'deferred_interest', label: 'Diferidos con intereses' },
-              ] as const
-            ).map((tab) => (
-              <button
-                key={tab.id}
-                type="button"
-                onClick={() => setKindFilter(tab.id)}
-                className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
-                  kindFilter === tab.id
-                    ? 'bg-white dark:bg-zinc-800 text-zinc-900 dark:text-zinc-50 shadow-xs'
-                    : 'text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100'
-                }`}
-              >
-                {tab.label}
-              </button>
-            ))}
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-1 rounded-lg bg-zinc-100 dark:bg-[#121215] p-1 border border-zinc-200 dark:border-zinc-800 w-fit">
+              {(
+                [
+                  { id: 'all', label: 'Todos los planes' },
+                  { id: 'msi', label: 'MSI (0%)' },
+                  { id: 'deferred_fee', label: 'Con comisión + IVA' },
+                  { id: 'deferred_interest', label: 'Con intereses' },
+                  { id: 'one_time_deferred', label: 'Pagar hasta…' },
+                ] as const
+              ).map((tab) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setKindFilter(tab.id)}
+                  className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                    kindFilter === tab.id
+                      ? 'bg-white dark:bg-zinc-800 text-zinc-900 dark:text-zinc-50 shadow-xs'
+                      : 'text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100'
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </div>
+
+            {creditCards.length > 0 && (
+              <div className="flex items-center gap-2 text-xs">
+                <span className="text-zinc-500">Tarjeta:</span>
+                <select
+                  value={cardFilter}
+                  onChange={(e) => setCardFilter(e.target.value)}
+                  className="rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#121215] px-2.5 py-1.5 text-xs text-zinc-900 dark:text-zinc-100"
+                >
+                  <option value="all">Todas las tarjetas ({creditCards.length})</option>
+                  {creditCards.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
           </div>
+
+          {/* Stacked Overlapping Monthly Schedule */}
+          {stackedMonthlySchedule.length > 0 && (
+            <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#121215] overflow-hidden">
+              <div className="px-5 py-4 border-b border-zinc-200 dark:border-zinc-800 flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+                    Empalme mensual de planes y promociones activas
+                  </h3>
+                  <p className="text-xs text-zinc-500">
+                    Total acumulado que pagarás cada mes cuando coinciden múltiples compras a plazos
+                    o promociones diferidas. Haz clic en un mes para ver cada plan por separado.
+                  </p>
+                </div>
+                <div className="text-xs font-mono tabular-nums text-zinc-500">
+                  {stackedMonthlySchedule.length} mes(es) con cobros pendientes
+                </div>
+              </div>
+
+              <div className="divide-y divide-zinc-200/80 dark:divide-zinc-800/80">
+                {stackedMonthlySchedule.map((bucket) => {
+                  const isMonthOpen =
+                    expandedMonthKey === bucket.monthKey ||
+                    (expandedMonthKey === null && bucket.monthKey === stackedMonthlySchedule[0]?.monthKey);
+                  return (
+                    <div key={bucket.monthKey}>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setExpandedMonthKey(isMonthOpen ? '__none__' : bucket.monthKey)
+                        }
+                        className="w-full px-5 py-3 flex flex-wrap items-center justify-between gap-3 text-left hover:bg-zinc-50 dark:hover:bg-zinc-900/40 transition-colors"
+                      >
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          {isMonthOpen ? (
+                            <ChevronDown className="h-3.5 w-3.5 text-zinc-400 shrink-0" />
+                          ) : (
+                            <ChevronRight className="h-3.5 w-3.5 text-zinc-400 shrink-0" />
+                          )}
+                          <span className="text-xs font-semibold text-zinc-900 dark:text-zinc-100">
+                            {bucket.monthFullLabel}
+                          </span>
+                          <span className="text-[11px] text-zinc-500">
+                            · {bucket.plansCount} {bucket.plansCount === 1 ? 'plan' : 'planes empalmados'}
+                          </span>
+                          {bucket.byCard.length > 1 && (
+                            <span className="hidden md:inline text-[11px] text-zinc-500 truncate">
+                              ({bucket.byCard.map((c) => `${c.cardName}: ${formatMXN(c.totalMXN, true)}`).join(' · ')})
+                            </span>
+                          )}
+                        </div>
+                        <div className="font-mono text-xs font-semibold tabular-nums text-indigo-600 dark:text-indigo-400 shrink-0">
+                          Total mes: {formatMXN(bucket.pendingAmountMXN)}
+                        </div>
+                      </button>
+
+                      {isMonthOpen && (
+                        <div className="px-5 pb-3.5 pt-1 bg-zinc-50/60 dark:bg-[#09090B]/50 space-y-1.5">
+                          {bucket.items.map((item) => (
+                            <div
+                              key={`${bucket.monthKey}_${item.planId}_${item.installmentNumber}`}
+                              className="flex flex-wrap items-center justify-between gap-2 text-xs py-1 border-b last:border-b-0 border-zinc-200/60 dark:border-zinc-800/60"
+                            >
+                              <div className="min-w-0">
+                                <span className="font-medium text-zinc-900 dark:text-zinc-100">
+                                  {item.description}
+                                </span>
+                                <span className="text-zinc-500">
+                                  {' '}
+                                  · {item.cardName} · Cuota {item.installmentNumber}/{item.totalMonths} ·{' '}
+                                  {item.kind === 'one_time_deferred'
+                                    ? item.payUntilLabel || 'Pagar hasta…'
+                                    : item.kind === 'msi'
+                                      ? 'MSI 0%'
+                                      : item.kind === 'deferred_fee'
+                                        ? 'Con comisión + IVA'
+                                        : 'Con intereses'}
+                                  {item.kind !== 'one_time_deferred' && item.payUntilLabel
+                                    ? ` · ${item.payUntilLabel}`
+                                    : ''}
+                                </span>
+                              </div>
+                              <div className="flex items-center gap-3 shrink-0 font-mono tabular-nums">
+                                <span className="text-[11px] text-zinc-500">
+                                  {formatDateES(item.dueDate)}
+                                </span>
+                                <span className="font-semibold text-zinc-900 dark:text-zinc-100">
+                                  {formatMXN(item.amountMXN)}
+                                </span>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
 
           {plans.length === 0 ? (
             <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#121215] p-10 text-center">
@@ -489,14 +632,15 @@ export const InstallmentsPage: React.FC<InstallmentsPageProps> = ({ onNewExpense
                 No hay planes de mensualidades registrados
               </p>
               <p className="mt-1 text-xs text-zinc-500">
-                Al registrar un gasto con tarjeta de crédito y elegir MSI o Compra diferida con
-                intereses, su tabla de mensualidades aparecerá automáticamente aquí.
+                Al registrar un gasto con tarjeta de crédito y elegir MSI, diferido con comisión/intereses
+                o promoción "Pagar hasta…", su tabla de cobros aparecerá automáticamente aquí.
               </p>
             </div>
           ) : (
             plans.map(({ plan, stats }) => {
               const card = accountMap.get(plan.accountId);
               const isExpanded = expandedPlanId === plan.id;
+              const lastChargeISO = plan.lastChargeDate || stats.lastEntry?.dueDate || plan.firstChargeDate;
 
               return (
                 <div
@@ -516,25 +660,46 @@ export const InstallmentsPage: React.FC<InstallmentsPageProps> = ({ onNewExpense
                           <ChevronRight className="h-4 w-4 mt-1 text-zinc-400 shrink-0" />
                         )}
                         <div className="min-w-0">
-                          <div className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
-                            {plan.description}
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+                              {plan.description}
+                            </span>
+                            {plan.payUntilLabel && (
+                              <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-300">
+                                {plan.payUntilLabel}
+                              </span>
+                            )}
                           </div>
                           <div className="mt-0.5 text-xs text-zinc-500 dark:text-zinc-400">
                             {card?.name ?? 'Tarjeta'} · {plan.merchant || 'Comercio'} ·{' '}
-                            {plan.kind === 'msi'
-                              ? `${plan.totalMonths} MSI (0% interés)`
-                              : plan.kind === 'deferred_fee'
-                                ? `Diferido ${plan.totalMonths}m (comisión ${formatMXN(plan.openingFeeMXN)})`
-                                : `Diferido ${plan.totalMonths}m (${plan.annualInterestRate}% anual)`}
-                            {plan.isPreExistingInitial ? ' · MSI previo (deuda inicial)' : ''} ·
-                            Primer cobro {formatDateES(plan.firstChargeDate)}
+                            {plan.kind === 'one_time_deferred'
+                              ? '1 exhibición diferida'
+                              : plan.kind === 'msi'
+                                ? `${plan.totalMonths} MSI (0% interés)`
+                                : plan.kind === 'deferred_fee'
+                                  ? `Diferido ${plan.totalMonths}m (comisión ${formatMXN(plan.openingFeeMXN)}${plan.feeIVAMXN && plan.feeIVAMXN > 0 ? ' c/IVA' : ''})`
+                                  : `Diferido ${plan.totalMonths}m (${plan.annualInterestRate}% anual)`}
+                            {plan.isPreExistingInitial ? ' · Compra previa' : ''}
+                          </div>
+                          <div className="mt-0.5 text-[11px] font-mono tabular-nums text-zinc-500">
+                            Primer cobro: {formatDateES(plan.firstChargeDate)} · Última cuota:{' '}
+                            {formatDateES(lastChargeISO)}
+                            {plan.openingFeeMXN > 0 && plan.feeBaseMXN !== undefined && (
+                              <>
+                                {' · '}Comisión: {formatMXN(plan.feeBaseMXN)} + IVA (
+                                {plan.feeIvaPct ?? 0}%) {formatMXN(plan.feeIVAMXN ?? 0)} ={' '}
+                                {formatMXN(plan.openingFeeMXN)}
+                              </>
+                            )}
                           </div>
                         </div>
                       </button>
 
                       <div className="flex items-center gap-4 shrink-0">
                         <div className="text-right">
-                          <div className="text-[11px] text-zinc-500">Mensualidad</div>
+                          <div className="text-[11px] text-zinc-500">
+                            {plan.kind === 'one_time_deferred' ? 'Pago diferido' : 'Mensualidad'}
+                          </div>
                           <div className="font-mono text-sm font-semibold tabular-nums text-zinc-900 dark:text-zinc-100">
                             {formatMXN(plan.monthlyPaymentMXN)}
                           </div>
@@ -558,7 +723,7 @@ export const InstallmentsPage: React.FC<InstallmentsPageProps> = ({ onNewExpense
                         </div>
                       </div>
                       <div>
-                        <span className="text-zinc-500">Costo financiero</span>
+                        <span className="text-zinc-500">Costo financiero (c/IVA)</span>
                         <div className="mt-0.5 font-mono font-medium tabular-nums text-amber-600 dark:text-amber-400">
                           {formatMXN(plan.totalFinancialCostMXN)}
                         </div>

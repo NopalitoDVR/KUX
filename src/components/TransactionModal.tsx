@@ -1,5 +1,15 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { X, Plus, Calculator, ArrowRightLeft, Tag, AlertTriangle, CheckCircle2, Gift } from 'lucide-react';
+import {
+  X,
+  Plus,
+  Calculator,
+  ArrowRightLeft,
+  Tag,
+  AlertTriangle,
+  CheckCircle2,
+  Gift,
+  CalendarClock,
+} from 'lucide-react';
 import {
   CardRewardBenefitType,
   CreditAccount,
@@ -13,7 +23,11 @@ import {
   TransactionType,
 } from '../types/finance';
 import { useFinance } from '../context/FinanceContext';
-import { calculateDeferredFinancing } from '../engine/installments';
+import {
+  calculateDeferredFinancing,
+  calculateFeeWithIVA,
+  formatPayUntilLabel,
+} from '../engine/installments';
 import {
   PROMOTION_CATEGORY_LABELS,
   PromotionSuggestion,
@@ -25,6 +39,7 @@ import {
   formatDateES,
   formatMXN,
   getTodayISO,
+  MONTHS_SHORT_ES,
   PAYMENT_METHODS,
   round2,
 } from '../utils/format';
@@ -109,10 +124,16 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
   const [annualInterestRate, setAnnualInterestRate] = useState<string>('24');
   const [openingFeePct, setOpeningFeePct] = useState<string>('0');
   const [openingFeeFixed, setOpeningFeeFixed] = useState<string>('0');
+  const [openingFeeIncludeIVA, setOpeningFeeIncludeIVA] = useState<boolean>(true);
   const [feeType, setFeeType] = useState<'pct' | 'fixed'>('pct');
   const [feeValue, setFeeValue] = useState<string>('6');
   const [feeIncludeIVA, setFeeIncludeIVA] = useState<boolean>(true);
+  const [feeIvaPct, setFeeIvaPct] = useState<string>('16');
   const [firstChargeDate, setFirstChargeDate] = useState<string>(addMonthsISO(getTodayISO(), 1));
+
+  // Combinable "Pagar hasta [mes/fecha]" deferred promotion (Buen Fin / Hot Sale)
+  const [payUntilEnabled, setPayUntilEnabled] = useState<boolean>(false);
+  const [payUntilDate, setPayUntilDate] = useState<string>(addMonthsISO(getTodayISO(), 3));
 
   // Combinable benefit checkboxes
   const [enableBankBonus, setEnableBankBonus] = useState<boolean>(false);
@@ -200,23 +221,64 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
 
   const totalExpectedBonusesMXN = round2(computedBankBonusMXN + computedCashbackMXN);
 
-  // Fee computation for deferred_interest & deferred_fee
-  const computedDeferredInterestFeeMXN = useMemo(() => {
+  // Fee computation with configurable IVA (16% default) for deferred_interest & deferred_fee
+  const parsedFeeIvaPct = Math.max(0, Number(feeIvaPct) || 0);
+
+  const computedDeferredInterestFeeDetails = useMemo(() => {
     const pctVal = (netPurchaseAfterDiscountMXN * (Number(openingFeePct) || 0)) / 100;
     const fixVal = Number(openingFeeFixed) || 0;
-    return round2(Math.max(0, pctVal + fixVal));
-  }, [netPurchaseAfterDiscountMXN, openingFeePct, openingFeeFixed]);
+    const baseFeeMXN = round2(Math.max(0, pctVal + fixVal));
+    const ivaMXN = openingFeeIncludeIVA ? round2((baseFeeMXN * parsedFeeIvaPct) / 100) : 0;
+    const totalFeeMXN = round2(baseFeeMXN + ivaMXN);
+    return { baseFeeMXN, ivaMXN, totalFeeMXN, ivaPct: openingFeeIncludeIVA ? parsedFeeIvaPct : 0 };
+  }, [
+    netPurchaseAfterDiscountMXN,
+    openingFeePct,
+    openingFeeFixed,
+    openingFeeIncludeIVA,
+    parsedFeeIvaPct,
+  ]);
 
   const computedDeferredFeeDetails = useMemo(() => {
-    const val = Math.max(0, Number(feeValue) || 0);
-    const baseFeeMXN =
-      feeType === 'pct'
-        ? round2((netPurchaseAfterDiscountMXN * val) / 100)
-        : round2(val);
-    const ivaMXN = feeIncludeIVA ? round2(baseFeeMXN * 0.16) : 0;
-    const totalFeeMXN = round2(baseFeeMXN + ivaMXN);
-    return { baseFeeMXN, ivaMXN, totalFeeMXN };
-  }, [feeType, feeValue, feeIncludeIVA, netPurchaseAfterDiscountMXN]);
+    return calculateFeeWithIVA({
+      principalMXN: netPurchaseAfterDiscountMXN,
+      feeType,
+      feeValue: Math.max(0, Number(feeValue) || 0),
+      includeIVA: feeIncludeIVA,
+      ivaPct: parsedFeeIvaPct,
+    });
+  }, [feeType, feeValue, feeIncludeIVA, parsedFeeIvaPct, netPurchaseAfterDiscountMXN]);
+
+  const effectiveFirstChargeDate = useMemo(() => {
+    if (payUntilEnabled && payUntilDate) return payUntilDate;
+    return firstChargeDate || addMonthsISO(date, 1);
+  }, [payUntilEnabled, payUntilDate, firstChargeDate, date]);
+
+  const payUntilLabel = useMemo(
+    () => (payUntilEnabled && payUntilDate ? formatPayUntilLabel(payUntilDate) : ''),
+    [payUntilEnabled, payUntilDate]
+  );
+
+  // Quick month presets for "Pagar hasta..." (next 2, 3, 4, 6 months aligned to card payment due day)
+  const payUntilQuickOptions = useMemo(() => {
+    const cardDueDay =
+      selectedAccount?.type === 'credit' ? selectedAccount.paymentDueDay : 15;
+    const baseDate = date || getTodayISO();
+    return [2, 3, 4, 6].map((offset) => {
+      const shifted = addMonthsISO(baseDate, offset);
+      const [yStr, mStr] = shifted.split('-');
+      const y = Number(yStr);
+      const m = Number(mStr);
+      const maxD = new Date(y, m, 0).getDate();
+      const clampedD = Math.max(1, Math.min(cardDueDay || 15, maxD));
+      const iso = `${y}-${String(m).padStart(2, '0')}-${String(clampedD).padStart(2, '0')}`;
+      return {
+        offset,
+        iso,
+        label: `${MONTHS_SHORT_ES[m - 1]} ${y}`,
+      };
+    });
+  }, [date, selectedAccount]);
 
   const deferredPreview = useMemo(() => {
     if (!isCreditCardExpense) return null;
@@ -228,7 +290,7 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
         months: activeMonths,
         annualInterestRate: 0,
         openingFeeMXN: computedDeferredFeeDetails.totalFeeMXN,
-        firstChargeDate: firstChargeDate || addMonthsISO(date, 1),
+        firstChargeDate: effectiveFirstChargeDate,
         spreadFeeAcrossInstallments: true,
       });
     }
@@ -238,8 +300,10 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
       annualInterestRate:
         paymentModality === 'deferred_interest' ? Number(annualInterestRate) || 0 : 0,
       openingFeeMXN:
-        paymentModality === 'deferred_interest' ? computedDeferredInterestFeeMXN : 0,
-      firstChargeDate: firstChargeDate || addMonthsISO(date, 1),
+        paymentModality === 'deferred_interest'
+          ? computedDeferredInterestFeeDetails.totalFeeMXN
+          : 0,
+      firstChargeDate: effectiveFirstChargeDate,
     });
   }, [
     isCreditCardExpense,
@@ -247,10 +311,9 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
     netPurchaseAfterDiscountMXN,
     activeMonths,
     annualInterestRate,
-    computedDeferredInterestFeeMXN,
+    computedDeferredInterestFeeDetails.totalFeeMXN,
     computedDeferredFeeDetails.totalFeeMXN,
-    firstChargeDate,
-    date,
+    effectiveFirstChargeDate,
   ]);
 
   const estimatedNetPurchaseCostMXN = round2(
@@ -374,15 +437,23 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
         }
         setAnnualInterestRate(String(p.annualInterestRate ?? 24));
         setOpeningFeePct(String(p.openingFeePct ?? 0));
-        setOpeningFeeFixed(p.openingFeePct ? '0' : String(p.openingFeeMXN ?? 0));
+        const restoredBaseFee =
+          p.feeBaseMXN !== undefined
+            ? p.feeBaseMXN
+            : round2((p.openingFeeMXN ?? 0) - (p.feeIVAMXN ?? 0));
+        setOpeningFeeFixed(p.openingFeePct ? '0' : String(restoredBaseFee));
+        setOpeningFeeIncludeIVA(p.feeIncludeIVA ?? true);
         setFeeType(p.feeType ?? (p.openingFeePct ? 'pct' : 'fixed'));
         setFeeValue(
           p.feeType === 'fixed'
-            ? String(round2((p.openingFeeMXN ?? 0) - (p.feeIVAMXN ?? 0)))
+            ? String(restoredBaseFee)
             : String(p.openingFeePct ?? 6)
         );
         setFeeIncludeIVA(p.feeIncludeIVA ?? true);
+        setFeeIvaPct(String(p.feeIvaPct ?? 16));
         setFirstChargeDate(p.firstChargeDate ?? addMonthsISO(editingTransaction.date, 1));
+        setPayUntilEnabled(Boolean(p.payUntilEnabled && p.payUntilDate));
+        setPayUntilDate(p.payUntilDate ?? addMonthsISO(editingTransaction.date, 3));
 
         // Hydrate combinable benefits
         const hasBankBonus =
@@ -452,6 +523,10 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
         setPromoLabel(p.promoLabel ?? '');
       } else {
         setPaymentModality('one_time');
+        setPayUntilEnabled(false);
+        setPayUntilDate(addMonthsISO(editingTransaction.date, 3));
+        setFeeIvaPct('16');
+        setOpeningFeeIncludeIVA(true);
         setEnableBankBonus(false);
         setEnableCashback(false);
         setEnableDiscount(false);
@@ -502,10 +577,14 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
       setAnnualInterestRate('24');
       setOpeningFeePct('0');
       setOpeningFeeFixed('0');
+      setOpeningFeeIncludeIVA(true);
       setFeeType('pct');
       setFeeValue('6');
       setFeeIncludeIVA(true);
+      setFeeIvaPct('16');
       setFirstChargeDate(addMonthsISO(today, 1));
+      setPayUntilEnabled(false);
+      setPayUntilDate(addMonthsISO(today, 3));
       setEnableBankBonus(false);
       setBankBonusPct('10');
       setBankBonusCapMXN('2500');
@@ -719,6 +798,7 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
       }
 
       const labelParts: string[] = [];
+      if (payUntilLabel) labelParts.push(payUntilLabel);
       if (paymentModality === 'msi') labelParts.push(`${activeMonths} MSI`);
       if (paymentModality === 'deferred_interest')
         labelParts.push(`Diferido ${activeMonths}m (${annualInterestRate}%)`);
@@ -726,7 +806,7 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
         labelParts.push(
           `Diferido ${activeMonths}m (comisión ${
             feeType === 'pct' ? `${feeValue}%` : formatMXN(Number(feeValue) || 0)
-          }${feeIncludeIVA ? ' + IVA' : ''})`
+          }${feeIncludeIVA ? ` + IVA ${parsedFeeIvaPct}%` : ''})`
         );
       if (computedBankBonusMXN > 0)
         labelParts.push(`Bonif. ${bankBonusPct}% (${formatMXN(computedBankBonusMXN)})`);
@@ -738,12 +818,32 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
 
       const finalExpectedCb = totalExpectedBonusesMXN;
       const isAlreadyCredited = reconciliationStatus === 'credited' && finalExpectedCb > 0;
+      const isFeeOrInterest =
+        paymentModality === 'deferred_interest' || paymentModality === 'deferred_fee';
+      const resolvedFeeBaseMXN =
+        paymentModality === 'deferred_fee'
+          ? computedDeferredFeeDetails.baseFeeMXN
+          : paymentModality === 'deferred_interest'
+            ? computedDeferredInterestFeeDetails.baseFeeMXN
+            : undefined;
+      const resolvedFeeIvaMXN =
+        paymentModality === 'deferred_fee'
+          ? computedDeferredFeeDetails.ivaMXN
+          : paymentModality === 'deferred_interest'
+            ? computedDeferredInterestFeeDetails.ivaMXN
+            : undefined;
+      const resolvedFeeIncludeIVA =
+        paymentModality === 'deferred_fee'
+          ? feeIncludeIVA
+          : paymentModality === 'deferred_interest'
+            ? openingFeeIncludeIVA
+            : undefined;
 
       promotion = {
         kind: resolvedKind,
         paymentModality,
         bankPromotionId: linkedBankPromoId,
-        months: paymentModality !== 'one_time' ? activeMonths : undefined,
+        months: paymentModality !== 'one_time' ? activeMonths : payUntilEnabled ? 1 : undefined,
         annualInterestRate:
           paymentModality === 'deferred_interest' ? Number(annualInterestRate) || 0 : undefined,
         openingFeePct:
@@ -752,21 +852,31 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
             : paymentModality === 'deferred_fee' && feeType === 'pct'
               ? Number(feeValue) || 0
               : undefined,
+        feeBaseMXN: resolvedFeeBaseMXN,
         openingFeeMXN:
           paymentModality === 'deferred_interest'
-            ? computedDeferredInterestFeeMXN
+            ? computedDeferredInterestFeeDetails.totalFeeMXN
             : paymentModality === 'deferred_fee'
               ? computedDeferredFeeDetails.totalFeeMXN
               : undefined,
         feeType: paymentModality === 'deferred_fee' ? feeType : undefined,
-        feeIncludeIVA: paymentModality === 'deferred_fee' ? feeIncludeIVA : undefined,
-        feeIVAMXN:
-          paymentModality === 'deferred_fee' ? computedDeferredFeeDetails.ivaMXN : undefined,
+        feeIncludeIVA: resolvedFeeIncludeIVA,
+        feeIvaPct: isFeeOrInterest && resolvedFeeIncludeIVA ? parsedFeeIvaPct : undefined,
+        feeIVAMXN: resolvedFeeIvaMXN,
         totalInterestMXN: deferredPreview?.totalInterestMXN ?? 0,
         totalFinancialCostMXN: deferredPreview?.totalFinancialCostMXN ?? 0,
-        monthlyPaymentMXN: deferredPreview?.monthlyPaymentMXN,
+        monthlyPaymentMXN:
+          deferredPreview?.monthlyPaymentMXN ??
+          (paymentModality === 'one_time' && payUntilEnabled
+            ? netPurchaseAfterDiscountMXN
+            : undefined),
         firstChargeDate:
-          paymentModality !== 'one_time' ? firstChargeDate || addMonthsISO(date, 1) : undefined,
+          paymentModality !== 'one_time' || payUntilEnabled
+            ? effectiveFirstChargeDate
+            : undefined,
+        payUntilEnabled: payUntilEnabled || undefined,
+        payUntilDate: payUntilEnabled && payUntilDate ? payUntilDate : undefined,
+        payUntilLabel: payUntilLabel || undefined,
         bankBonusPct: enableBankBonus ? Math.max(0, Number(bankBonusPct) || 0) : undefined,
         bankBonusCapMXN: enableBankBonus ? Math.max(0, Number(bankBonusCapMXN) || 0) : undefined,
         bankBonusMXN: computedBankBonusMXN > 0 ? computedBankBonusMXN : undefined,
@@ -1464,13 +1574,16 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
                     <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                       <div>
                         <label className="block text-xs font-medium text-zinc-700 dark:text-zinc-300 mb-1">
-                          Primera fecha de cobro
+                          {payUntilEnabled
+                            ? 'Primer cobro (controlado por "Pagar hasta")'
+                            : 'Primera fecha de cobro'}
                         </label>
                         <input
                           type="date"
-                          value={firstChargeDate}
+                          value={effectiveFirstChargeDate}
+                          disabled={payUntilEnabled}
                           onChange={(e) => setFirstChargeDate(e.target.value)}
-                          className="w-full rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-[#09090B] px-2.5 py-1.5 font-mono text-xs tabular-nums text-zinc-900 dark:text-zinc-100"
+                          className="w-full rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-[#09090B] px-2.5 py-1.5 font-mono text-xs tabular-nums text-zinc-900 dark:text-zinc-100 disabled:opacity-60"
                         />
                       </div>
 
@@ -1492,7 +1605,7 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
                           <div className="grid grid-cols-2 gap-2">
                             <div>
                               <label className="block text-xs font-medium text-zinc-700 dark:text-zinc-300 mb-1">
-                                Comisión (%)
+                                Com. sin IVA (%)
                               </label>
                               <input
                                 type="number"
@@ -1505,7 +1618,7 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
                             </div>
                             <div>
                               <label className="block text-xs font-medium text-zinc-700 dark:text-zinc-300 mb-1">
-                                Fija (MXN)
+                                Fija sin IVA ($)
                               </label>
                               <input
                                 type="number"
@@ -1524,7 +1637,7 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
                         <>
                           <div>
                             <label className="block text-xs font-medium text-zinc-700 dark:text-zinc-300 mb-1">
-                              Comisión por diferir
+                              Comisión sin IVA
                             </label>
                             <div className="flex items-center gap-1.5">
                               <select
@@ -1545,35 +1658,130 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
                               />
                             </div>
                           </div>
-                          <div className="flex flex-col justify-end">
-                            <label className="flex items-center gap-2 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-[#09090B] px-2.5 py-1.5 text-xs text-zinc-700 dark:text-zinc-300 cursor-pointer">
-                              <input
-                                type="checkbox"
-                                checked={feeIncludeIVA}
-                                onChange={(e) => setFeeIncludeIVA(e.target.checked)}
-                                className="h-3.5 w-3.5 accent-emerald-600"
-                              />
-                              <span>Sumar IVA 16%</span>
+                          <div>
+                            <label className="block text-xs font-medium text-zinc-700 dark:text-zinc-300 mb-1">
+                              IVA de comisión (%)
                             </label>
-                            <span className="mt-1 font-mono text-[11px] tabular-nums text-zinc-500">
-                              Base {formatMXN(computedDeferredFeeDetails.baseFeeMXN)}
-                              {feeIncludeIVA
-                                ? ` + IVA ${formatMXN(computedDeferredFeeDetails.ivaMXN)}`
-                                : ''}
-                            </span>
+                            <div className="flex items-center gap-1.5">
+                              <label className="flex items-center gap-1.5 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-[#09090B] px-2 py-1.5 text-xs text-zinc-700 dark:text-zinc-300 cursor-pointer shrink-0">
+                                <input
+                                  type="checkbox"
+                                  checked={feeIncludeIVA}
+                                  onChange={(e) => setFeeIncludeIVA(e.target.checked)}
+                                  className="h-3.5 w-3.5 accent-emerald-600"
+                                />
+                                <span>IVA</span>
+                              </label>
+                              <input
+                                type="number"
+                                step="0.5"
+                                min="0"
+                                max="50"
+                                disabled={!feeIncludeIVA}
+                                value={feeIvaPct}
+                                onChange={(e) => setFeeIvaPct(e.target.value)}
+                                className="w-full rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-[#09090B] px-2 py-1.5 font-mono text-xs tabular-nums text-zinc-900 dark:text-zinc-100 disabled:opacity-50"
+                              />
+                            </div>
                           </div>
                         </>
                       )}
                     </div>
 
+                    {/* Explicit Commission + IVA Breakdown Strip */}
+                    {paymentModality === 'deferred_fee' && computedDeferredFeeDetails.baseFeeMXN > 0 && (
+                      <div className="grid grid-cols-3 gap-2 rounded-lg border border-amber-500/25 bg-amber-500/5 px-3 py-2 text-xs">
+                        <div>
+                          <span className="text-[11px] text-zinc-500 block">Comisión sin IVA</span>
+                          <span className="font-mono font-semibold tabular-nums text-zinc-900 dark:text-zinc-100">
+                            {formatMXN(computedDeferredFeeDetails.baseFeeMXN)}
+                          </span>
+                        </div>
+                        <div>
+                          <span className="text-[11px] text-zinc-500 block">
+                            IVA ({feeIncludeIVA ? `${parsedFeeIvaPct}%` : '0%'})
+                          </span>
+                          <span className="font-mono font-semibold tabular-nums text-amber-600 dark:text-amber-400">
+                            +{formatMXN(computedDeferredFeeDetails.ivaMXN)}
+                          </span>
+                        </div>
+                        <div>
+                          <span className="text-[11px] text-zinc-500 block">Total comisión c/IVA</span>
+                          <span className="font-mono font-bold tabular-nums text-amber-700 dark:text-amber-300">
+                            {formatMXN(computedDeferredFeeDetails.totalFeeMXN)}
+                          </span>
+                        </div>
+                      </div>
+                    )}
+
+                    {paymentModality === 'deferred_interest' &&
+                      computedDeferredInterestFeeDetails.baseFeeMXN > 0 && (
+                        <div className="rounded-lg border border-amber-500/25 bg-amber-500/5 px-3 py-2 space-y-2 text-xs">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <label className="flex items-center gap-1.5 text-[11px] text-zinc-700 dark:text-zinc-300 cursor-pointer">
+                              <input
+                                type="checkbox"
+                                checked={openingFeeIncludeIVA}
+                                onChange={(e) => setOpeningFeeIncludeIVA(e.target.checked)}
+                                className="h-3.5 w-3.5 accent-emerald-600"
+                              />
+                              <span>Aplicar IVA a la comisión</span>
+                            </label>
+                            {openingFeeIncludeIVA && (
+                              <div className="flex items-center gap-1 text-[11px]">
+                                <span className="text-zinc-500">IVA %</span>
+                                <input
+                                  type="number"
+                                  step="0.5"
+                                  min="0"
+                                  max="50"
+                                  value={feeIvaPct}
+                                  onChange={(e) => setFeeIvaPct(e.target.value)}
+                                  className="w-16 rounded border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#09090B] px-1.5 py-0.5 font-mono text-xs tabular-nums"
+                                />
+                              </div>
+                            )}
+                          </div>
+                          <div className="grid grid-cols-3 gap-2">
+                            <div>
+                              <span className="text-[11px] text-zinc-500 block">Comisión sin IVA</span>
+                              <span className="font-mono font-semibold tabular-nums">
+                                {formatMXN(computedDeferredInterestFeeDetails.baseFeeMXN)}
+                              </span>
+                            </div>
+                            <div>
+                              <span className="text-[11px] text-zinc-500 block">
+                                IVA ({openingFeeIncludeIVA ? `${parsedFeeIvaPct}%` : '0%'})
+                              </span>
+                              <span className="font-mono font-semibold tabular-nums text-amber-600 dark:text-amber-400">
+                                +{formatMXN(computedDeferredInterestFeeDetails.ivaMXN)}
+                              </span>
+                            </div>
+                            <div>
+                              <span className="text-[11px] text-zinc-500 block">Total con IVA</span>
+                              <span className="font-mono font-bold tabular-nums text-amber-700 dark:text-amber-300">
+                                {formatMXN(computedDeferredInterestFeeDetails.totalFeeMXN)}
+                              </span>
+                            </div>
+                          </div>
+                        </div>
+                      )}
+
                     {/* Live Installment Preview */}
                     {deferredPreview && (
                       <div className="rounded-lg border border-zinc-200/80 dark:border-zinc-800 bg-zinc-50 dark:bg-[#09090B] p-3">
-                        <div className="flex items-center gap-2 text-xs font-semibold text-zinc-900 dark:text-zinc-100 mb-2">
-                          <Calculator className="h-3.5 w-3.5 text-emerald-500" />
-                          <span>
-                            Tabla de mensualidades ({deferredPreview.months} cuotas)
-                          </span>
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-semibold text-zinc-900 dark:text-zinc-100 mb-2">
+                          <div className="flex items-center gap-2">
+                            <Calculator className="h-3.5 w-3.5 text-emerald-500" />
+                            <span>
+                              Tabla de mensualidades ({deferredPreview.months} cuotas)
+                            </span>
+                          </div>
+                          {payUntilLabel && (
+                            <span className="rounded border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-300">
+                              {payUntilLabel}
+                            </span>
+                          )}
                         </div>
                         <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
                           <div>
@@ -1595,9 +1803,9 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
                             </div>
                           </div>
                           <div>
-                            <div className="text-zinc-500">Total financiado</div>
+                            <div className="text-zinc-500">Primer cobro</div>
                             <div className="mt-0.5 font-mono font-semibold tabular-nums text-zinc-900 dark:text-zinc-100">
-                              {formatMXN(deferredPreview.totalPayableMXN)}
+                              {formatDateES(deferredPreview.entries[0]?.dueDate ?? '')}
                             </div>
                           </div>
                           <div>
@@ -1614,6 +1822,88 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
                     )}
                   </div>
                 )}
+
+                {/* Combinable "Pagar hasta [mes/fecha]" Promotion (Buen Fin / Hot Sale) */}
+                <div
+                  className={`rounded-lg border p-3 transition-colors ${
+                    payUntilEnabled
+                      ? 'border-emerald-500/50 bg-emerald-500/5'
+                      : 'border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#121215]'
+                  }`}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <label className="flex items-center gap-2 text-xs font-medium text-zinc-900 dark:text-zinc-100 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={payUntilEnabled}
+                        onChange={(e) => {
+                          const next = e.target.checked;
+                          setPayUntilEnabled(next);
+                          if (next && !payUntilDate) {
+                            setPayUntilDate(payUntilQuickOptions[1]?.iso ?? addMonthsISO(date, 3));
+                          }
+                        }}
+                        className="h-4 w-4 accent-emerald-600"
+                      />
+                      <CalendarClock className="h-3.5 w-3.5 text-emerald-500 shrink-0" />
+                      <span>Promoción “Pagar hasta…” (Buen Fin / Hot Sale — acumulable)</span>
+                    </label>
+                    {payUntilEnabled && payUntilLabel && (
+                      <span className="font-mono text-[11px] font-semibold text-emerald-600 dark:text-emerald-400">
+                        {payUntilLabel}
+                      </span>
+                    )}
+                  </div>
+
+                  {payUntilEnabled && (
+                    <div className="mt-3 space-y-2.5 pt-2.5 border-t border-zinc-200/70 dark:border-zinc-800/70">
+                      <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                        Difiere el primer cobro hasta el mes/fecha límite elegida y combínalo con{' '}
+                        {paymentModality === 'one_time'
+                          ? '1 exhibición (pago único diferido)'
+                          : `${activeMonths} meses`}{' '}
+                        y cualquier bonificación, cashback, descuento o puntos.
+                      </p>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {payUntilQuickOptions.map((opt) => (
+                            <button
+                              key={opt.offset}
+                              type="button"
+                              onClick={() => setPayUntilDate(opt.iso)}
+                              className={`rounded-md border px-2 py-1 text-[11px] font-medium transition-colors ${
+                                payUntilDate === opt.iso
+                                  ? 'border-emerald-500 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                                  : 'border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-[#09090B] text-zinc-700 dark:text-zinc-300 hover:border-zinc-400'
+                              }`}
+                            >
+                              {opt.label} (+{opt.offset}m)
+                            </button>
+                          ))}
+                        </div>
+                        <div className="flex items-center gap-1.5 ml-auto">
+                          <span className="text-[11px] text-zinc-500">Fecha primer cobro:</span>
+                          <input
+                            type="date"
+                            value={payUntilDate}
+                            onChange={(e) => setPayUntilDate(e.target.value)}
+                            className="rounded-md border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#09090B] px-2 py-1 font-mono text-xs tabular-nums text-zinc-900 dark:text-zinc-100"
+                          />
+                        </div>
+                      </div>
+                      {paymentModality === 'one_time' && netPurchaseAfterDiscountMXN > 0 && (
+                        <div className="flex flex-wrap items-center justify-between gap-2 rounded-md bg-white dark:bg-[#09090B] border border-zinc-200 dark:border-zinc-800 px-3 py-2 text-xs">
+                          <span className="text-zinc-500">
+                            Cargo único diferido ({payUntilLabel || formatDateES(payUntilDate)})
+                          </span>
+                          <span className="font-mono font-semibold tabular-nums text-emerald-600 dark:text-emerald-400">
+                            {formatMXN(netPurchaseAfterDiscountMXN)} el {formatDateES(payUntilDate)}
+                          </span>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
               </div>
 
               {/* STEP 2: Combinable Accumulable Benefits (Checkboxes) */}

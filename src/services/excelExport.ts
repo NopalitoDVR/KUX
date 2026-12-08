@@ -110,11 +110,13 @@ export function buildExcelWorkbookXML(db: FinanceDatabase): string {
         { value: accountMap.get(plan.accountId) ?? plan.accountId },
         {
           value:
-            plan.kind === 'msi'
-              ? 'MSI'
-              : plan.kind === 'deferred_fee'
-                ? 'Diferido con comisión'
-                : 'Diferido con intereses',
+            plan.kind === 'one_time_deferred'
+              ? plan.payUntilLabel || 'Pago diferido (Pagar hasta)'
+              : plan.kind === 'msi'
+                ? 'MSI'
+                : plan.kind === 'deferred_fee'
+                  ? 'Diferido con comisión + IVA'
+                  : 'Diferido con intereses',
         },
         { value: plan.originalAmountMXN, type: 'Number' },
         { value: plan.totalFinancialCostMXN, type: 'Number' },

@@ -21,6 +21,7 @@ import {
   computeAnnualCalendarSummaries,
   computeMonthlyCalendarDetail,
 } from '../engine/calendar';
+import { computeMonthlyStackedInstallments } from '../engine/installments';
 import { getDayOfWeekISO, formatISOParts } from '../engine/businessDays';
 import { formatDateES, formatMXN, MONTHS_FULL_ES } from '../utils/format';
 
@@ -62,10 +63,19 @@ export const CalendarPage: React.FC = () => {
         gastos: acc.gastos + m.gastosMXN,
         pagosTarjetas: acc.pagosTarjetas + m.pagosTarjetasMXN,
         msi: acc.msi + m.mensualidadesMsiMXN,
+        anualidades: acc.anualidades + m.anualidadesMXN,
         inversiones: acc.inversiones + m.inversionesMXN,
         compromisos: acc.compromisos + m.compromisosProgramadosMXN,
       }),
-      { ingresos: 0, gastos: 0, pagosTarjetas: 0, msi: 0, inversiones: 0, compromisos: 0 }
+      {
+        ingresos: 0,
+        gastos: 0,
+        pagosTarjetas: 0,
+        msi: 0,
+        anualidades: 0,
+        inversiones: 0,
+        compromisos: 0,
+      }
     );
   }, [annualMonths]);
 
@@ -73,6 +83,14 @@ export const CalendarPage: React.FC = () => {
     () => computeMonthlyCalendarDetail(db, year, selectedMonth0),
     [db, year, selectedMonth0]
   );
+
+  const selectedMonthKey = `${year}-${String(selectedMonth0 + 1).padStart(2, '0')}`;
+  const monthlyStackedPlans = useMemo(() => {
+    const buckets = computeMonthlyStackedInstallments(db.installmentPlans, db.accounts, {
+      fromMonthKey: selectedMonthKey,
+    });
+    return buckets.find((b) => b.monthKey === selectedMonthKey) ?? null;
+  }, [db.installmentPlans, db.accounts, selectedMonthKey]);
 
   const activeMonthSummary = annualMonths[selectedMonth0] ?? annualMonths[0];
 
@@ -267,6 +285,14 @@ export const CalendarPage: React.FC = () => {
                         {formatMXN(m.mensualidadesMsiMXN, true)}
                       </span>
                     </div>
+                    {m.anualidadesMXN > 0 && (
+                      <div className="flex justify-between">
+                        <span className="font-sans text-zinc-500">Anualidades TDC</span>
+                        <span className="text-rose-600 dark:text-rose-400">
+                          {formatMXN(m.anualidadesMXN, true)}
+                        </span>
+                      </div>
+                    )}
                     <div className="flex justify-between">
                       <span className="font-sans text-zinc-500">Inversiones</span>
                       <span className="text-teal-600 dark:text-teal-400">
@@ -339,6 +365,14 @@ export const CalendarPage: React.FC = () => {
                   {formatMXN(activeMonthSummary.mensualidadesMsiMXN, true)}
                 </strong>
               </span>
+              {activeMonthSummary.anualidadesMXN > 0 && (
+                <span>
+                  Anualidad TDC:{' '}
+                  <strong className="font-mono text-rose-600 dark:text-rose-400">
+                    {formatMXN(activeMonthSummary.anualidadesMXN, true)}
+                  </strong>
+                </span>
+              )}
               <span>
                 Inversiones:{' '}
                 <strong className="font-mono text-teal-600 dark:text-teal-400">
@@ -378,6 +412,7 @@ export const CalendarPage: React.FC = () => {
                 const hasDue = d.events.some((e) => e.kind === 'payment_due');
                 const hasAuto = d.events.some((e) => e.kind === 'automation');
                 const hasMsi = d.events.some((e) => e.kind === 'msi');
+                const hasAnnualFee = d.events.some((e) => e.kind === 'annual_fee');
 
                 return (
                   <button
@@ -408,6 +443,9 @@ export const CalendarPage: React.FC = () => {
                       {hasDue && (
                         <div className="truncate text-red-600 dark:text-red-400">Límite pago</div>
                       )}
+                      {hasAnnualFee && (
+                        <div className="truncate text-rose-600 dark:text-rose-400">Anualidad TDC</div>
+                      )}
                       {hasAuto && (
                         <div className="truncate text-amber-600 dark:text-amber-400">Programado</div>
                       )}
@@ -424,6 +462,69 @@ export const CalendarPage: React.FC = () => {
               })}
             </div>
           </div>
+
+          {/* Stacked Overlapping Plans for Selected Month */}
+          {monthlyStackedPlans && monthlyStackedPlans.items.length > 0 && (
+            <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#121215] p-5 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+                    Empalme de planes y promociones — {monthlyStackedPlans.monthFullLabel}
+                  </h3>
+                  <p className="text-xs text-zinc-500">
+                    {monthlyStackedPlans.plansCount}{' '}
+                    {monthlyStackedPlans.plansCount === 1
+                      ? 'plan activo en este mes'
+                      : 'planes/promociones que coinciden este mes'}
+                    {monthlyStackedPlans.byCard.length > 1
+                      ? ` · ${monthlyStackedPlans.byCard
+                          .map((c) => `${c.cardName}: ${formatMXN(c.totalMXN, true)}`)
+                          .join(' · ')}`
+                      : ''}
+                  </p>
+                </div>
+                <div className="text-right">
+                  <div className="text-[11px] text-zinc-500">Total acumulado del mes</div>
+                  <div className="font-mono text-sm font-semibold tabular-nums text-indigo-600 dark:text-indigo-400">
+                    {formatMXN(monthlyStackedPlans.totalAmountMXN)}
+                  </div>
+                </div>
+              </div>
+              <div className="divide-y divide-zinc-200/70 dark:divide-zinc-800/70 border-t border-zinc-200 dark:border-zinc-800 pt-2">
+                {monthlyStackedPlans.items.map((item) => (
+                  <div
+                    key={`${item.planId}_${item.installmentNumber}`}
+                    className="flex flex-wrap items-center justify-between gap-2 py-1.5 text-xs"
+                  >
+                    <div className="min-w-0">
+                      <span className="font-medium text-zinc-900 dark:text-zinc-100">
+                        {item.description}
+                      </span>
+                      <span className="text-zinc-500">
+                        {' '}
+                        · {item.cardName} · Cuota {item.installmentNumber}/{item.totalMonths} ·{' '}
+                        {item.kind === 'one_time_deferred'
+                          ? item.payUntilLabel || 'Pagar hasta…'
+                          : item.kind === 'msi'
+                            ? 'MSI'
+                            : item.kind === 'deferred_fee'
+                              ? 'Comisión + IVA'
+                              : 'Con intereses'}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-3 font-mono tabular-nums shrink-0">
+                      <span className="text-[11px] text-zinc-500">
+                        {formatDateES(item.dueDate)}
+                      </span>
+                      <span className="font-semibold text-zinc-900 dark:text-zinc-100">
+                        {formatMXN(item.amountMXN)}
+                      </span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
 
           {/* Daily Projected Cashflow Chart */}
           <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#121215] p-5">
@@ -584,9 +685,11 @@ export const CalendarPage: React.FC = () => {
                                   className={`font-mono font-semibold tabular-nums ${
                                     ev.kind === 'income'
                                       ? 'text-emerald-600 dark:text-emerald-400'
-                                      : ev.kind === 'automation'
-                                        ? 'text-amber-600 dark:text-amber-400'
-                                        : 'text-zinc-900 dark:text-zinc-100'
+                                      : ev.kind === 'annual_fee'
+                                        ? 'text-rose-600 dark:text-rose-400'
+                                        : ev.kind === 'automation'
+                                          ? 'text-amber-600 dark:text-amber-400'
+                                          : 'text-zinc-900 dark:text-zinc-100'
                                   }`}
                                 >
                                   {formatMXN(ev.amountMXN)}

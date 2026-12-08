@@ -153,6 +153,17 @@ export interface CreditCardRewardsProgram {
   automationRule: CardRewardAutomationRule;
 }
 
+export interface CreditCardAnnualFee {
+  enabled: boolean;
+  amountWithoutIVAMXN: number;
+  includeIVA: boolean;
+  ivaPct: number; // default 16
+  ivaMXN: number;
+  totalWithIVAMXN: number;
+  chargeMonth: number; // 1..12
+  chargeDay?: number; // 1..31 (optional, defaults to cutoffDay or 1)
+}
+
 export interface CreditAccount extends BaseAccount {
   type: 'credit';
   bank: string;
@@ -164,6 +175,7 @@ export interface CreditAccount extends BaseAccount {
   cat: number; // % CAT
   minPaymentPct: number; // e.g., 5 (%)
   rewardsProgram?: CreditCardRewardsProgram;
+  annualFee?: CreditCardAnnualFee;
 }
 
 export interface DebitAccount extends BaseAccount {
@@ -210,10 +222,30 @@ export interface LoanAccount extends BaseAccount {
 export interface InitialMsiDraft {
   id: string;
   description: string;
-  amountMXN: number; // Saldo pendiente o monto total según amountMode
+  merchant?: string;
+  purchaseDate?: string; // YYYY-MM-DD
+  amountMXN: number; // Monto total original o saldo pendiente según amountMode
   amountMode?: 'remaining' | 'total';
+  paymentModality?: PaymentModality; // 'one_time' | 'msi' | 'deferred_interest' | 'deferred_fee'
   totalMonths: number;
   remainingMonths: number;
+  annualInterestRate?: number;
+  feeType?: 'pct' | 'fixed';
+  feeValue?: number; // comisión sin IVA (% o $ MXN)
+  feeIncludeIVA?: boolean;
+  feeIvaPct?: number; // default 16
+  payUntilEnabled?: boolean;
+  payUntilDate?: string; // YYYY-MM-DD
+  // Beneficios acumulables opcionales
+  bankBonusPct?: number;
+  bankBonusCapMXN?: number;
+  cashbackPct?: number;
+  cashbackCapMXN?: number;
+  discountType?: 'mxn' | 'pct';
+  discountValue?: number;
+  pointsEarned?: number;
+  promoLabel?: string;
+  includeInCardBalance?: boolean;
 }
 
 export type Account = CreditAccount | DebitAccount | InvestmentAccount | LoanAccount;
@@ -252,13 +284,18 @@ export interface TransactionPromotion {
   annualInterestRate?: number;
   openingFeePct?: number;
   openingFeeMXN?: number;
+  feeBaseMXN?: number; // comisión sin IVA
   feeType?: 'pct' | 'fixed';
   feeIncludeIVA?: boolean;
+  feeIvaPct?: number; // default 16
   feeIVAMXN?: number;
   totalInterestMXN?: number;
   totalFinancialCostMXN?: number;
   monthlyPaymentMXN?: number;
   firstChargeDate?: string;
+  payUntilEnabled?: boolean;
+  payUntilDate?: string; // YYYY-MM-DD (fecha límite / primer cobro diferido tipo Buen Fin / Hot Sale)
+  payUntilLabel?: string; // ej. "Paga hasta Marzo 2027"
   benefitPct?: number;
   benefitValueMXN?: number;
   // Combinable benefits
@@ -344,6 +381,9 @@ export interface Transaction {
   esTransferenciaInterna?: boolean;
   perfilOrigenId?: string;
   perfilDestinoId?: string;
+  // Importación histórica desde configuración de tarjeta (evita duplicar cuotas ya pagadas en el saldo)
+  isHistoricalImport?: boolean;
+  historicalBalanceImpactMXN?: number;
   createdAt: string;
 }
 
@@ -364,7 +404,7 @@ export interface InstallmentPlan {
   accountId: string; // credit card ID
   description: string;
   merchant: string;
-  kind: 'msi' | 'deferred_interest' | 'deferred_fee';
+  kind: 'msi' | 'deferred_interest' | 'deferred_fee' | 'one_time_deferred';
   isPreExistingInitial?: boolean;
   originalAmountMXN: number;
   totalFinancialCostMXN: number;
@@ -373,8 +413,16 @@ export interface InstallmentPlan {
   totalMonths: number;
   annualInterestRate: number;
   openingFeeMXN: number;
+  feeBaseMXN?: number;
+  feeIvaPct?: number;
+  feeIVAMXN?: number;
   purchaseDate: string;
   firstChargeDate: string;
+  lastChargeDate?: string;
+  payUntilDate?: string;
+  payUntilLabel?: string;
+  promoSummary?: string;
+  expectedBenefitMXN?: number;
   entries: InstallmentEntry[];
 }
 

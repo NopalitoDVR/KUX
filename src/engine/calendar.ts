@@ -2,7 +2,8 @@ import { FinanceDatabase } from '../types/finance';
 import { computeAccountBalanceMXN, getEffectiveExpenseChargeMXN } from './accounting';
 import { resolveOccurrencesInRange, ResolvedOccurrence } from './automations';
 import { formatISOParts, getDaysInMonth, getMexicoCityTodayISO } from './businessDays';
-import { MONTHS_FULL_ES, MONTHS_SHORT_ES, round2 } from '../utils/format';
+import { getCreditCardAnnualFeeForMonth } from './installments';
+import { formatMXN, MONTHS_FULL_ES, MONTHS_SHORT_ES, round2 } from '../utils/format';
 
 export interface CalendarDayEvent {
   id: string;
@@ -14,6 +15,7 @@ export interface CalendarDayEvent {
     | 'cutoff'
     | 'payment_due'
     | 'msi'
+    | 'annual_fee'
     | 'automation'
     | 'income'
     | 'expense'
@@ -34,6 +36,7 @@ export interface CalendarMonthSummary {
   gastosMXN: number;
   pagosTarjetasMXN: number;
   mensualidadesMsiMXN: number;
+  anualidadesMXN: number;
   inversionesMXN: number;
   compromisosProgramadosMXN: number;
   netoMXN: number;
@@ -92,7 +95,18 @@ export function computeAnnualCalendarSummaries(
       }
     }
 
-    let compromisosProgramadosMXN = 0;
+    let anualidadesMXN = 0;
+    let annualFeeEventsCount = 0;
+    for (const card of activeCards) {
+      if (card.type !== 'credit') continue;
+      const af = getCreditCardAnnualFeeForMonth(card, mIdx + 1);
+      if (af) {
+        anualidadesMXN = round2(anualidadesMXN + af.totalMXN);
+        annualFeeEventsCount++;
+      }
+    }
+
+    let compromisosProgramadosMXN = anualidadesMXN;
     let pendingAutomationsCount = 0;
     for (const occ of occurrences) {
       if (!occ.effectiveDate.startsWith(ymPrefix)) continue;
@@ -113,10 +127,16 @@ export function computeAnnualCalendarSummaries(
       gastosMXN,
       pagosTarjetasMXN,
       mensualidadesMsiMXN,
+      anualidadesMXN,
       inversionesMXN,
       compromisosProgramadosMXN,
       netoMXN: round2(ingresosMXN - gastosMXN),
-      eventsCount: txEventsCount + msiEventsCount + pendingAutomationsCount + activeCards.length * 2,
+      eventsCount:
+        txEventsCount +
+        msiEventsCount +
+        annualFeeEventsCount +
+        pendingAutomationsCount +
+        activeCards.length * 2,
       cutoffsCount: activeCards.length,
       dueDatesCount: activeCards.length,
       pendingAutomationsCount,
@@ -192,11 +212,38 @@ export function computeMonthlyCalendarDetail(
       kind: 'payment_due',
       cashflowImpactMXN: 0,
     });
+
+    const af = getCreditCardAnnualFeeForMonth(acc, month1to12);
+    if (af) {
+      const afDay = Math.min(af.day, totalDays);
+      pushEvent(afDay, {
+        id: `af_${acc.id}_${ymPrefix}`,
+        date: formatISOParts(year, month1to12, afDay),
+        day: afDay,
+        title: `Anualidad tarjeta · ${acc.name}`,
+        subtitle:
+          af.ivaMXN > 0
+            ? `${acc.bank} · Base ${formatMXN(af.baseMXN)} + IVA (${af.ivaPct}%) ${formatMXN(af.ivaMXN)}`
+            : `${acc.bank} · Anualidad sin IVA`,
+        kind: 'annual_fee',
+        amountMXN: af.totalMXN,
+        cashflowImpactMXN: 0, // charged to card
+        statusLabel: 'Anualidad',
+      });
+    }
   }
 
-  // 2. MSI & Deferred Installment entries in this month
+  // 2. MSI, Deferred & "Pagar hasta..." entries in this month
   for (const plan of db.installmentPlans) {
     const cardName = accountMap.get(plan.accountId)?.name ?? 'Tarjeta';
+    const kindLabel =
+      plan.kind === 'msi'
+        ? 'MSI'
+        : plan.kind === 'deferred_fee'
+          ? 'Comisión + IVA'
+          : plan.kind === 'one_time_deferred'
+            ? plan.payUntilLabel || 'Pago diferido'
+            : 'Con intereses';
     for (const entry of plan.entries) {
       if (!entry.dueDate.startsWith(ymPrefix)) continue;
       const day = Number(entry.dueDate.slice(8, 10));
@@ -205,9 +252,9 @@ export function computeMonthlyCalendarDetail(
         date: entry.dueDate,
         day,
         title: plan.description,
-        subtitle: `${cardName} · Cuota ${entry.installmentNumber}/${plan.totalMonths} (${
-          plan.kind === 'msi' ? 'MSI' : 'Diferido'
-        })`,
+        subtitle: `${cardName} · Cuota ${entry.installmentNumber}/${plan.totalMonths} (${kindLabel})${
+          plan.payUntilLabel && plan.kind !== 'one_time_deferred' ? ` · ${plan.payUntilLabel}` : ''
+        }`,
         kind: 'msi',
         amountMXN: entry.amountMXN,
         cashflowImpactMXN: 0, // billed on credit card, paid via card_payment

@@ -20,7 +20,7 @@ import {
 import { useFinance } from '../context/FinanceContext';
 import { computeAccountBalanceMXN, computeInvestmentBreakdown } from '../engine/accounting';
 import { computeCreditCardSummary, CreditCardSummary } from '../engine/creditCard';
-import { formatDateES, formatMXN, formatPct, round2 } from '../utils/format';
+import { formatDateES, formatMXN, formatPct, MONTHS_FULL_ES, round2 } from '../utils/format';
 import { OwnerTag } from '../components/ProfileAvatar';
 
 interface AccountsPageProps {
@@ -274,6 +274,23 @@ export const AccountsPage: React.FC<AccountsPageProps> = ({
                             : cs.card.rewardsProgram.automationRule === 'one_time_only'
                               ? 'Auto en 1 exhibición'
                               : 'Aplicación manual'}
+                        </div>
+                      )}
+                      {cs.card.annualFee?.enabled && cs.card.annualFee.totalWithIVAMXN > 0 && (
+                        <div className="mt-1 text-[11px] text-amber-600 dark:text-amber-400">
+                          Anualidad:{' '}
+                          <span className="font-mono font-semibold tabular-nums">
+                            {formatMXN(cs.card.annualFee.totalWithIVAMXN)}
+                          </span>{' '}
+                          <span className="text-zinc-500">
+                            (
+                            {cs.card.annualFee.includeIVA
+                              ? `${formatMXN(cs.card.annualFee.amountWithoutIVAMXN)} + ${cs.card.annualFee.ivaPct}% IVA`
+                              : 'sin IVA'}
+                            {' · '}cobro en{' '}
+                            {MONTHS_FULL_ES[Math.max(0, Math.min(11, cs.card.annualFee.chargeMonth - 1))]}
+                            {cs.card.annualFee.chargeDay ? ` día ${cs.card.annualFee.chargeDay}` : ''})
+                          </span>
                         </div>
                       )}
                     </div>

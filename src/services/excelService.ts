@@ -1299,11 +1299,13 @@ export function exportAnnualConsolidatedXLSX(db: FinanceDatabase, year: number):
       Descripcion: safeCellText(plan.description),
       Tarjeta: safeCellText(accountMap.get(plan.accountId) ?? plan.accountId),
       Modalidad:
-        plan.kind === 'msi'
-          ? 'MSI'
-          : plan.kind === 'deferred_fee'
-            ? 'Diferido con comisión'
-            : 'Diferido con intereses',
+        plan.kind === 'one_time_deferred'
+          ? plan.payUntilLabel || 'Pago diferido (Pagar hasta)'
+          : plan.kind === 'msi'
+            ? 'MSI'
+            : plan.kind === 'deferred_fee'
+              ? 'Diferido con comisión + IVA'
+              : 'Diferido con intereses',
       Importe_Original_MXN: plan.originalAmountMXN,
       Costo_Financiero_MXN: plan.totalFinancialCostMXN,
       Mensualidad_MXN: plan.monthlyPaymentMXN,

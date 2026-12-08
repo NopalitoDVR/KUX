@@ -1,5 +1,92 @@
-import { InstallmentEntry, InstallmentPlan } from '../types/finance';
-import { addMonthsISO, round2 } from '../utils/format';
+import {
+  Account,
+  CreditAccount,
+  InitialMsiDraft,
+  InstallmentEntry,
+  InstallmentPlan,
+} from '../types/finance';
+import { addMonthsISO, getTodayISO, MONTHS_FULL_ES, MONTHS_SHORT_ES, round2 } from '../utils/format';
+
+export interface FeeIVABreakdown {
+  baseFeeMXN: number;
+  includeIVA: boolean;
+  ivaPct: number;
+  ivaMXN: number;
+  totalFeeMXN: number;
+}
+
+/**
+ * Calculates commission / annual fee breakdown with configurable IVA (16% default).
+ */
+export function calculateFeeWithIVA(params: {
+  principalMXN?: number;
+  feeType: 'pct' | 'fixed';
+  feeValue: number;
+  includeIVA: boolean;
+  ivaPct?: number;
+}): FeeIVABreakdown {
+  const safeVal = Math.max(0, Number(params.feeValue) || 0);
+  const principal = Math.max(0, Number(params.principalMXN) || 0);
+  const baseFeeMXN =
+    params.feeType === 'pct' ? round2((principal * safeVal) / 100) : round2(safeVal);
+  const ivaPct = params.includeIVA ? Math.max(0, Number(params.ivaPct ?? 16)) : 0;
+  const ivaMXN = params.includeIVA ? round2((baseFeeMXN * ivaPct) / 100) : 0;
+  const totalFeeMXN = round2(baseFeeMXN + ivaMXN);
+  return {
+    baseFeeMXN,
+    includeIVA: params.includeIVA,
+    ivaPct,
+    ivaMXN,
+    totalFeeMXN,
+  };
+}
+
+/**
+ * Formats a human-readable Spanish label for "Pagar hasta [mes año]", e.g. "Paga hasta Marzo 2027".
+ */
+export function formatPayUntilLabel(payUntilDate?: string): string {
+  if (!payUntilDate || payUntilDate.length < 7) return '';
+  const [yStr, mStr] = payUntilDate.split('-');
+  const y = Number(yStr);
+  const m = Number(mStr);
+  if (!y || !m || m < 1 || m > 12) return `Paga hasta ${payUntilDate}`;
+  return `Paga hasta ${MONTHS_FULL_ES[m - 1]} ${y}`;
+}
+
+function makeClampedISO(year: number, monthIndex0: number, day: number): string {
+  const normalizedYear = year + Math.floor(monthIndex0 / 12);
+  const normalizedMonth = ((monthIndex0 % 12) + 12) % 12;
+  const maxDay = new Date(normalizedYear, normalizedMonth + 1, 0).getDate();
+  const clampedDay = Math.max(1, Math.min(day, maxDay));
+  return `${normalizedYear}-${String(normalizedMonth + 1).padStart(2, '0')}-${String(clampedDay).padStart(2, '0')}`;
+}
+
+/**
+ * Computes the first billing payment due date for a purchase on a credit card,
+ * honoring an optional "Pagar hasta [fecha]" deferred start date.
+ */
+export function computeFirstChargeDateForCard(params: {
+  purchaseDate: string;
+  cutoffDay: number;
+  paymentDueDay: number;
+  payUntilEnabled?: boolean;
+  payUntilDate?: string;
+}): string {
+  if (params.payUntilEnabled && params.payUntilDate && /^\d{4}-\d{2}-\d{2}$/.test(params.payUntilDate)) {
+    return params.payUntilDate;
+  }
+  const [py, pm, pd] = params.purchaseDate.split('-').map(Number);
+  if (!py || !pm || !pd) return addMonthsISO(getTodayISO(), 1);
+  const pMonth0 = pm - 1;
+  const cutoffDay = Math.max(1, Math.min(31, params.cutoffDay || 15));
+  const dueDay = Math.max(1, Math.min(31, params.paymentDueDay || 5));
+
+  // Cutoff cycle in which this purchase lands
+  const cutoffMonth0 = pd <= cutoffDay ? pMonth0 : pMonth0 + 1;
+  // Payment due date after that cutoff
+  const dueMonth0 = dueDay >= cutoffDay ? cutoffMonth0 : cutoffMonth0 + 1;
+  return makeClampedISO(py, dueMonth0, dueDay);
+}
 
 export interface DeferredCalculation {
   principalMXN: number;
@@ -137,24 +224,35 @@ export function createInstallmentPlan(params: {
   accountId: string;
   description: string;
   merchant: string;
-  kind: 'msi' | 'deferred_interest' | 'deferred_fee';
+  kind: 'msi' | 'deferred_interest' | 'deferred_fee' | 'one_time_deferred';
   originalAmountMXN: number;
   totalMonths: number;
   annualInterestRate: number;
   openingFeeMXN: number;
+  feeBaseMXN?: number;
+  feeIvaPct?: number;
+  feeIVAMXN?: number;
   purchaseDate: string;
   firstChargeDate: string;
+  payUntilDate?: string;
+  payUntilLabel?: string;
+  promoSummary?: string;
+  expectedBenefitMXN?: number;
   markPaidThroughDate?: string;
 }): InstallmentPlan {
+  const effectiveMonths = params.kind === 'one_time_deferred' ? 1 : Math.max(1, params.totalMonths);
   const calc = calculateDeferredFinancing({
     principalMXN: params.originalAmountMXN,
-    months: params.totalMonths,
+    months: effectiveMonths,
     annualInterestRate: params.kind === 'deferred_interest' ? params.annualInterestRate : 0,
-    openingFeeMXN: params.kind === 'msi' ? 0 : params.openingFeeMXN,
+    openingFeeMXN:
+      params.kind === 'msi' || params.kind === 'one_time_deferred' ? 0 : params.openingFeeMXN,
     firstChargeDate: params.firstChargeDate,
     markPaidThroughDate: params.markPaidThroughDate,
     spreadFeeAcrossInstallments: params.kind === 'deferred_fee',
   });
+
+  const lastChargeDate = calc.entries[calc.entries.length - 1]?.dueDate ?? params.firstChargeDate;
 
   return {
     id: params.id,
@@ -170,9 +268,209 @@ export function createInstallmentPlan(params: {
     totalMonths: calc.months,
     annualInterestRate: calc.annualInterestRate,
     openingFeeMXN: calc.openingFeeMXN,
+    feeBaseMXN: params.feeBaseMXN,
+    feeIvaPct: params.feeIvaPct,
+    feeIVAMXN: params.feeIVAMXN,
     purchaseDate: params.purchaseDate,
     firstChargeDate: params.firstChargeDate,
+    lastChargeDate,
+    payUntilDate: params.payUntilDate,
+    payUntilLabel: params.payUntilLabel,
+    promoSummary: params.promoSummary,
+    expectedBenefitMXN: params.expectedBenefitMXN,
     entries: calc.entries,
+  };
+}
+
+export interface HistoricalMovementPreview {
+  valid: boolean;
+  originalAmountMXN: number;
+  instantDiscountMXN: number;
+  financedPrincipalMXN: number;
+  feeBreakdown: FeeIVABreakdown;
+  totalInterestMXN: number;
+  totalFinancialCostMXN: number;
+  totalPayableMXN: number;
+  monthlyPaymentMXN: number;
+  totalMonths: number;
+  paidCount: number;
+  pendingCount: number;
+  paidAmountMXN: number;
+  remainingBalanceMXN: number;
+  firstChargeDate: string;
+  lastChargeDate: string;
+  payUntilLabel: string;
+  expectedBankBonusMXN: number;
+  expectedCashbackMXN: number;
+  totalExpectedBenefitMXN: number;
+  createsPlan: boolean;
+  planKind: InstallmentPlan['kind'] | null;
+  entries: InstallmentEntry[];
+}
+
+/**
+ * Automatically evaluates a historical/existing card movement or promotion from its original
+ * purchase date to todayISO, determining elapsed installments, remaining installments,
+ * real remaining balance, IVA-inclusive fees, and deferred "Pagar hasta..." schedules.
+ */
+export function calculateHistoricalMovementPreview(
+  draft: InitialMsiDraft,
+  cardConfig: { cutoffDay: number; paymentDueDay: number },
+  todayISO: string = getTodayISO()
+): HistoricalMovementPreview {
+  const originalAmountMXN = Math.max(0, round2(Number(draft.amountMXN) || 0));
+  const modality = draft.paymentModality ?? 'msi';
+  const purchaseDate =
+    draft.purchaseDate && /^\d{4}-\d{2}-\d{2}$/.test(draft.purchaseDate)
+      ? draft.purchaseDate
+      : todayISO;
+
+  // Instant discount
+  const rawDiscVal = Math.max(0, Number(draft.discountValue) || 0);
+  const instantDiscountMXN =
+    rawDiscVal > 0
+      ? draft.discountType === 'pct'
+        ? Math.min(originalAmountMXN, round2((originalAmountMXN * rawDiscVal) / 100))
+        : Math.min(originalAmountMXN, round2(rawDiscVal))
+      : 0;
+  const financedPrincipalMXN = Math.max(0, round2(originalAmountMXN - instantDiscountMXN));
+
+  // Benefits
+  const bonusPct = Math.max(0, Number(draft.bankBonusPct) || 0);
+  const rawBonus = bonusPct > 0 ? round2((financedPrincipalMXN * bonusPct) / 100) : 0;
+  const bonusCap = Math.max(0, Number(draft.bankBonusCapMXN) || 0);
+  const expectedBankBonusMXN = bonusCap > 0 ? Math.min(rawBonus, bonusCap) : rawBonus;
+
+  const cbPct = Math.max(0, Number(draft.cashbackPct) || 0);
+  const rawCb = cbPct > 0 ? round2((financedPrincipalMXN * cbPct) / 100) : 0;
+  const cbCap = Math.max(0, Number(draft.cashbackCapMXN) || 0);
+  const expectedCashbackMXN = cbCap > 0 ? Math.min(rawCb, cbCap) : rawCb;
+  const totalExpectedBenefitMXN = round2(expectedBankBonusMXN + expectedCashbackMXN);
+
+  // Commission + IVA (default 16%)
+  const feeApplies = modality === 'deferred_fee' || modality === 'deferred_interest';
+  const feeBreakdown = feeApplies
+    ? calculateFeeWithIVA({
+        principalMXN: financedPrincipalMXN,
+        feeType: draft.feeType ?? 'pct',
+        feeValue: Math.max(0, Number(draft.feeValue) || 0),
+        includeIVA: draft.feeIncludeIVA !== false,
+        ivaPct: draft.feeIvaPct ?? 16,
+      })
+    : { baseFeeMXN: 0, includeIVA: false, ivaPct: 0, ivaMXN: 0, totalFeeMXN: 0 };
+
+  const payUntilEnabled = Boolean(draft.payUntilEnabled && draft.payUntilDate);
+  const payUntilLabel = payUntilEnabled ? formatPayUntilLabel(draft.payUntilDate) : '';
+
+  const firstChargeDate = computeFirstChargeDateForCard({
+    purchaseDate,
+    cutoffDay: cardConfig.cutoffDay,
+    paymentDueDay: cardConfig.paymentDueDay,
+    payUntilEnabled,
+    payUntilDate: draft.payUntilDate,
+  });
+
+  // One-time non-deferred movement (1 exhibición)
+  if (modality === 'one_time' && !payUntilEnabled) {
+    const isAlreadyPastDue = firstChargeDate < todayISO;
+    const paidCount = isAlreadyPastDue ? 1 : 0;
+    const pendingCount = isAlreadyPastDue ? 0 : 1;
+    const remainingBalanceMXN = pendingCount > 0 ? financedPrincipalMXN : 0;
+    return {
+      valid: originalAmountMXN > 0,
+      originalAmountMXN,
+      instantDiscountMXN,
+      financedPrincipalMXN,
+      feeBreakdown,
+      totalInterestMXN: 0,
+      totalFinancialCostMXN: 0,
+      totalPayableMXN: financedPrincipalMXN,
+      monthlyPaymentMXN: financedPrincipalMXN,
+      totalMonths: 1,
+      paidCount,
+      pendingCount,
+      paidAmountMXN: isAlreadyPastDue ? financedPrincipalMXN : 0,
+      remainingBalanceMXN,
+      firstChargeDate,
+      lastChargeDate: firstChargeDate,
+      payUntilLabel: '',
+      expectedBankBonusMXN,
+      expectedCashbackMXN,
+      totalExpectedBenefitMXN,
+      createsPlan: false,
+      planKind: null,
+      entries: [],
+    };
+  }
+
+  const planKind: InstallmentPlan['kind'] =
+    modality === 'one_time' ? 'one_time_deferred' : modality;
+  const totalMonths =
+    planKind === 'one_time_deferred' ? 1 : Math.max(2, Math.round(Number(draft.totalMonths) || 6));
+
+  const calc = calculateDeferredFinancing({
+    principalMXN: financedPrincipalMXN,
+    months: totalMonths,
+    annualInterestRate:
+      planKind === 'deferred_interest' ? Math.max(0, Number(draft.annualInterestRate) || 0) : 0,
+    openingFeeMXN:
+      planKind === 'deferred_fee' || planKind === 'deferred_interest'
+        ? feeBreakdown.totalFeeMXN
+        : 0,
+    firstChargeDate,
+    // Mark installments whose due date is strictly before todayISO as already elapsed/paid
+    markPaidThroughDate: undefined,
+    spreadFeeAcrossInstallments: planKind === 'deferred_fee',
+  });
+
+  // Mark installments strictly prior to todayISO as paid (elapsed)
+  const entries: InstallmentEntry[] = calc.entries.map((entry) => {
+    const isPaid = entry.dueDate < todayISO;
+    return {
+      ...entry,
+      status: isPaid ? 'paid' : 'pending',
+      paidDate: isPaid ? entry.dueDate : undefined,
+    };
+  });
+
+  let paidCount = 0;
+  let paidAmountMXN = 0;
+  let remainingBalanceMXN = 0;
+  for (const e of entries) {
+    if (e.status === 'paid') {
+      paidCount++;
+      paidAmountMXN = round2(paidAmountMXN + e.amountMXN);
+    } else {
+      remainingBalanceMXN = round2(remainingBalanceMXN + e.amountMXN);
+    }
+  }
+  const pendingCount = entries.length - paidCount;
+  const lastChargeDate = entries[entries.length - 1]?.dueDate ?? firstChargeDate;
+
+  return {
+    valid: originalAmountMXN > 0,
+    originalAmountMXN,
+    instantDiscountMXN,
+    financedPrincipalMXN,
+    feeBreakdown,
+    totalInterestMXN: calc.totalInterestMXN,
+    totalFinancialCostMXN: calc.totalFinancialCostMXN,
+    totalPayableMXN: calc.totalPayableMXN,
+    monthlyPaymentMXN: calc.monthlyPaymentMXN,
+    totalMonths,
+    paidCount,
+    pendingCount,
+    paidAmountMXN,
+    remainingBalanceMXN,
+    firstChargeDate,
+    lastChargeDate,
+    payUntilLabel,
+    expectedBankBonusMXN,
+    expectedCashbackMXN,
+    totalExpectedBenefitMXN,
+    createsPlan: true,
+    planKind,
+    entries,
   };
 }
 
@@ -259,6 +557,7 @@ export function createPreExistingMsiPlan(params: {
     openingFeeMXN: 0,
     purchaseDate: params.purchaseDate,
     firstChargeDate: entries[0]?.dueDate ?? params.firstNextDueDate,
+    lastChargeDate: entries[entries.length - 1]?.dueDate ?? params.firstNextDueDate,
     entries,
   };
 }
@@ -270,6 +569,7 @@ export interface InstallmentPlanStats {
   remainingBalanceMXN: number;
   progressPct: number;
   nextEntry: InstallmentEntry | null;
+  lastEntry: InstallmentEntry | null;
 }
 
 export function getInstallmentPlanStats(plan: InstallmentPlan): InstallmentPlanStats {
@@ -292,6 +592,7 @@ export function getInstallmentPlanStats(plan: InstallmentPlan): InstallmentPlanS
 
   const pendingCount = plan.entries.length - paidCount;
   const progressPct = plan.entries.length > 0 ? (paidCount / plan.entries.length) * 100 : 100;
+  const lastEntry = plan.entries.length > 0 ? plan.entries[plan.entries.length - 1] : null;
 
   return {
     paidCount,
@@ -300,5 +601,143 @@ export function getInstallmentPlanStats(plan: InstallmentPlan): InstallmentPlanS
     remainingBalanceMXN,
     progressPct,
     nextEntry,
+    lastEntry,
   };
 }
+
+export interface MonthlyStackedInstallmentItem {
+  planId: string;
+  accountId: string;
+  cardName: string;
+  description: string;
+  kind: InstallmentPlan['kind'];
+  installmentNumber: number;
+  totalMonths: number;
+  dueDate: string;
+  amountMXN: number;
+  status: 'paid' | 'pending';
+  payUntilLabel?: string;
+}
+
+export interface MonthlyStackedScheduleBucket {
+  monthKey: string; // YYYY-MM
+  monthLabel: string; // e.g. "Mar 2027"
+  monthFullLabel: string; // e.g. "Marzo 2027"
+  items: MonthlyStackedInstallmentItem[];
+  totalAmountMXN: number;
+  pendingAmountMXN: number;
+  paidAmountMXN: number;
+  plansCount: number;
+  byCard: Array<{ cardId: string; cardName: string; totalMXN: number; count: number }>;
+}
+
+/**
+ * Groups all installment plan entries by calendar month (YYYY-MM) so the user can see each
+ * individual overlapping purchase/promotion AND the exact accumulated monthly total.
+ */
+export function computeMonthlyStackedInstallments(
+  plans: InstallmentPlan[],
+  accounts: Account[],
+  options?: {
+    onlyPending?: boolean;
+    cardId?: string;
+    fromMonthKey?: string; // YYYY-MM
+    maxMonths?: number;
+  }
+): MonthlyStackedScheduleBucket[] {
+  const accountMap = new Map(accounts.map((a) => [a.id, a]));
+  const map = new Map<string, MonthlyStackedInstallmentItem[]>();
+
+  for (const plan of plans) {
+    if (options?.cardId && options.cardId !== 'all' && plan.accountId !== options.cardId) {
+      continue;
+    }
+    const cardName = accountMap.get(plan.accountId)?.name ?? 'Tarjeta';
+    for (const entry of plan.entries) {
+      if (options?.onlyPending && entry.status !== 'pending') continue;
+      const monthKey = entry.dueDate.slice(0, 7);
+      if (options?.fromMonthKey && monthKey < options.fromMonthKey) continue;
+      const arr = map.get(monthKey) ?? [];
+      arr.push({
+        planId: plan.id,
+        accountId: plan.accountId,
+        cardName,
+        description: plan.description,
+        kind: plan.kind,
+        installmentNumber: entry.installmentNumber,
+        totalMonths: plan.totalMonths,
+        dueDate: entry.dueDate,
+        amountMXN: entry.amountMXN,
+        status: entry.status,
+        payUntilLabel: plan.payUntilLabel,
+      });
+      map.set(monthKey, arr);
+    }
+  }
+
+  const sortedKeys = Array.from(map.keys()).sort();
+  const slicedKeys = options?.maxMonths ? sortedKeys.slice(0, options.maxMonths) : sortedKeys;
+
+  return slicedKeys.map((monthKey) => {
+    const items = (map.get(monthKey) ?? []).sort((a, b) => a.dueDate.localeCompare(b.dueDate));
+    const [yStr, mStr] = monthKey.split('-');
+    const mIdx = Math.max(0, Math.min(11, Number(mStr) - 1));
+    let totalAmountMXN = 0;
+    let pendingAmountMXN = 0;
+    let paidAmountMXN = 0;
+    const cardTotals = new Map<string, { cardId: string; cardName: string; totalMXN: number; count: number }>();
+
+    for (const item of items) {
+      totalAmountMXN = round2(totalAmountMXN + item.amountMXN);
+      if (item.status === 'pending') {
+        pendingAmountMXN = round2(pendingAmountMXN + item.amountMXN);
+      } else {
+        paidAmountMXN = round2(paidAmountMXN + item.amountMXN);
+      }
+      const existing = cardTotals.get(item.accountId);
+      if (existing) {
+        existing.totalMXN = round2(existing.totalMXN + item.amountMXN);
+        existing.count += 1;
+      } else {
+        cardTotals.set(item.accountId, {
+          cardId: item.accountId,
+          cardName: item.cardName,
+          totalMXN: item.amountMXN,
+          count: 1,
+        });
+      }
+    }
+
+    return {
+      monthKey,
+      monthLabel: `${MONTHS_SHORT_ES[mIdx]} ${yStr}`,
+      monthFullLabel: `${MONTHS_FULL_ES[mIdx]} ${yStr}`,
+      items,
+      totalAmountMXN,
+      pendingAmountMXN,
+      paidAmountMXN,
+      plansCount: items.length,
+      byCard: Array.from(cardTotals.values()).sort((a, b) => b.totalMXN - a.totalMXN),
+    };
+  });
+}
+
+/**
+ * Helper to compute credit card annual fee for a specific month (1..12).
+ */
+export function getCreditCardAnnualFeeForMonth(
+  card: CreditAccount,
+  month1to12: number
+): { totalMXN: number; baseMXN: number; ivaMXN: number; ivaPct: number; day: number } | null {
+  const af = card.annualFee;
+  if (!af || !af.enabled || af.totalWithIVAMXN <= 0) return null;
+  if (af.chargeMonth !== month1to12) return null;
+  return {
+    totalMXN: round2(af.totalWithIVAMXN),
+    baseMXN: round2(af.amountWithoutIVAMXN),
+    ivaMXN: round2(af.ivaMXN),
+    ivaPct: af.includeIVA ? af.ivaPct : 0,
+    day: Math.max(1, Math.min(31, af.chargeDay || card.cutoffDay || 1)),
+  };
+}
+

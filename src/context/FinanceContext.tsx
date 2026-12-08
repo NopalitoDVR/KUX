@@ -35,7 +35,13 @@ import {
 } from '../types/finance';
 import { createEmptyDatabase, storageRepository } from '../services/storage';
 import { buildDemoDatabase } from '../services/demoData';
-import { createInstallmentPlan, createPreExistingMsiPlan } from '../engine/installments';
+import {
+  calculateHistoricalMovementPreview,
+  computeFirstChargeDateForCard,
+  createInstallmentPlan,
+  createPreExistingMsiPlan,
+  formatPayUntilLabel,
+} from '../engine/installments';
 import { computeAccountBalanceMXN } from '../engine/accounting';
 import {
   computeDashboardMetrics,
@@ -2094,6 +2100,174 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
     return `${ny}-${String(nm + 1).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
   };
 
+  const buildHistoricalRecordsForCard = (
+    card: Account,
+    ownerId: string,
+    drafts: InitialMsiDraft[] | undefined,
+    defaultCategoryId: string
+  ): { extraTransactions: Transaction[]; extraPlans: InstallmentPlan[] } => {
+    if (card.type !== 'credit' || !drafts || drafts.length === 0) {
+      return { extraTransactions: [], extraPlans: [] };
+    }
+    const todayISO = getMexicoCityTodayISO();
+    const extraTransactions: Transaction[] = [];
+    const extraPlans: InstallmentPlan[] = [];
+
+    for (const item of drafts) {
+      if ((Number(item.amountMXN) || 0) <= 0) continue;
+
+      // Legacy simple MSI draft without purchaseDate/paymentModality
+      if (!item.purchaseDate && !item.paymentModality) {
+        if (item.totalMonths >= 1 && item.remainingMonths >= 1) {
+          extraPlans.push(
+            createPreExistingMsiPlan({
+              id: generateId('plan'),
+              ownerId,
+              accountId: card.id,
+              description: item.description,
+              amountMXN: item.amountMXN,
+              amountMode: item.amountMode ?? 'remaining',
+              totalMonths: item.totalMonths,
+              remainingMonths: item.remainingMonths,
+              firstNextDueDate: buildNextDueISOForCard(card.paymentDueDay),
+              purchaseDate: todayISO,
+            })
+          );
+        }
+        continue;
+      }
+
+      const preview = calculateHistoricalMovementPreview(
+        item,
+        { cutoffDay: card.cutoffDay, paymentDueDay: card.paymentDueDay },
+        todayISO
+      );
+      if (!preview.valid) continue;
+
+      const txId = generateId('tx');
+      const planId = preview.createsPlan ? generateId('plan') : undefined;
+      const modality = item.paymentModality ?? 'msi';
+      const payUntilEnabled = Boolean(item.payUntilEnabled && item.payUntilDate);
+      const promoParts: string[] = [];
+      if (preview.payUntilLabel) promoParts.push(preview.payUntilLabel);
+      if (modality === 'msi') promoParts.push(`${preview.totalMonths} MSI`);
+      else if (modality === 'deferred_interest')
+        promoParts.push(`${preview.totalMonths}m (${item.annualInterestRate ?? 0}% anual)`);
+      else if (modality === 'deferred_fee')
+        promoParts.push(
+          `${preview.totalMonths}m c/comisión${preview.feeBreakdown.includeIVA ? ` + IVA ${preview.feeBreakdown.ivaPct}%` : ''}`
+        );
+      if (preview.expectedBankBonusMXN > 0) promoParts.push(`Bonif. ${item.bankBonusPct}%`);
+      if (preview.expectedCashbackMXN > 0) promoParts.push(`Cashback ${item.cashbackPct}%`);
+      if (preview.instantDiscountMXN > 0) promoParts.push(`Desc. ${formatMXN(preview.instantDiscountMXN)}`);
+      if ((item.pointsEarned ?? 0) > 0) promoParts.push(`${item.pointsEarned} pts`);
+      const promoSummary = item.promoLabel?.trim() || promoParts.join(' + ') || 'Movimiento previo';
+
+      if (preview.createsPlan && preview.planKind && planId) {
+        extraPlans.push({
+          id: planId,
+          ownerId,
+          transactionId: txId,
+          accountId: card.id,
+          description: item.description.trim() || 'Movimiento / promoción previa',
+          merchant: item.merchant?.trim() || card.name,
+          kind: preview.planKind,
+          isPreExistingInitial: preview.paidCount > 0,
+          originalAmountMXN: preview.financedPrincipalMXN,
+          totalFinancialCostMXN: preview.totalFinancialCostMXN,
+          totalPayableMXN: preview.totalPayableMXN,
+          monthlyPaymentMXN: preview.monthlyPaymentMXN,
+          totalMonths: preview.totalMonths,
+          annualInterestRate:
+            preview.planKind === 'deferred_interest'
+              ? Math.max(0, Number(item.annualInterestRate) || 0)
+              : 0,
+          openingFeeMXN: preview.feeBreakdown.totalFeeMXN,
+          feeBaseMXN: preview.feeBreakdown.baseFeeMXN,
+          feeIvaPct: preview.feeBreakdown.ivaPct,
+          feeIVAMXN: preview.feeBreakdown.ivaMXN,
+          purchaseDate: item.purchaseDate || todayISO,
+          firstChargeDate: preview.firstChargeDate,
+          lastChargeDate: preview.lastChargeDate,
+          payUntilDate: payUntilEnabled ? item.payUntilDate : undefined,
+          payUntilLabel: preview.payUntilLabel || undefined,
+          promoSummary,
+          expectedBenefitMXN: preview.totalExpectedBenefitMXN,
+          entries: preview.entries,
+        });
+      }
+
+      const balanceImpact =
+        item.includeInCardBalance === false ? 0 : preview.remainingBalanceMXN;
+
+      extraTransactions.push({
+        id: txId,
+        ownerId,
+        type: 'expense',
+        description: item.description.trim() || 'Movimiento previo en tarjeta',
+        amountOriginal: preview.originalAmountMXN,
+        currency: 'MXN',
+        exchangeRate: 1,
+        amountMXN: preview.originalAmountMXN,
+        date: item.purchaseDate || todayISO,
+        categoryId: defaultCategoryId,
+        accountId: card.id,
+        paymentMethod: 'Tarjeta de crédito',
+        merchant: item.merchant?.trim() || card.name,
+        notes:
+          preview.paidCount > 0
+            ? `Capturado desde configuración de tarjeta (${preview.paidCount}/${preview.totalMonths} cuotas ya transcurridas; saldo remanente ${formatMXN(preview.remainingBalanceMXN)}).`
+            : 'Capturado desde configuración de tarjeta.',
+        tags: ['tarjeta', 'historico'],
+        status: 'confirmed',
+        installmentPlanId: planId,
+        isHistoricalImport: true,
+        historicalBalanceImpactMXN: balanceImpact,
+        promotion: {
+          kind: modality,
+          paymentModality: modality,
+          months: preview.createsPlan ? preview.totalMonths : 1,
+          annualInterestRate:
+            modality === 'deferred_interest' ? Math.max(0, Number(item.annualInterestRate) || 0) : 0,
+          openingFeePct: item.feeType === 'pct' ? Math.max(0, Number(item.feeValue) || 0) : undefined,
+          feeBaseMXN: preview.feeBreakdown.baseFeeMXN,
+          openingFeeMXN: preview.feeBreakdown.totalFeeMXN,
+          feeType: item.feeType ?? 'pct',
+          feeIncludeIVA: preview.feeBreakdown.includeIVA,
+          feeIvaPct: preview.feeBreakdown.ivaPct,
+          feeIVAMXN: preview.feeBreakdown.ivaMXN,
+          totalInterestMXN: preview.totalInterestMXN,
+          totalFinancialCostMXN: preview.totalFinancialCostMXN,
+          monthlyPaymentMXN: preview.monthlyPaymentMXN,
+          firstChargeDate: preview.firstChargeDate,
+          payUntilEnabled,
+          payUntilDate: payUntilEnabled ? item.payUntilDate : undefined,
+          payUntilLabel: preview.payUntilLabel || undefined,
+          bankBonusPct: item.bankBonusPct || undefined,
+          bankBonusCapMXN: item.bankBonusCapMXN || undefined,
+          bankBonusMXN: preview.expectedBankBonusMXN || undefined,
+          cashbackPct: item.cashbackPct || undefined,
+          cashbackCapMXN: item.cashbackCapMXN || undefined,
+          cashbackMXN: preview.expectedCashbackMXN || undefined,
+          discountType: preview.instantDiscountMXN > 0 ? item.discountType ?? 'mxn' : undefined,
+          discountPct:
+            preview.instantDiscountMXN > 0 && item.discountType === 'pct'
+              ? item.discountValue
+              : undefined,
+          discountMXN: preview.instantDiscountMXN || undefined,
+          expectedCashbackMXN: preview.totalExpectedBenefitMXN || undefined,
+          creditedCashbackMXN: 0,
+          reconciliationStatus: preview.totalExpectedBenefitMXN > 0 ? 'pending' : undefined,
+          pointsEarned: item.pointsEarned || undefined,
+          promoLabel: promoSummary,
+        },
+        createdAt: new Date().toISOString(),
+      });
+    }
+
+    return { extraTransactions, extraPlans };
+  };
+
   const addAccount = useCallback(
     (input: Omit<Account, 'id' | 'createdAt'>, initialMsiItems?: InitialMsiDraft[]): Account => {
       const ownerId = input.ownerId || defaultOwnerId;
@@ -2104,79 +2278,65 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
         createdAt: new Date().toISOString(),
       } as Account;
 
-      const todayISO = getMexicoCityTodayISO();
-      const extraPlans: InstallmentPlan[] =
-        newAcc.type === 'credit' && initialMsiItems && initialMsiItems.length > 0
-          ? initialMsiItems
-              .filter((item) => item.amountMXN > 0 && item.totalMonths >= 1 && item.remainingMonths >= 1)
-              .map((item) =>
-                createPreExistingMsiPlan({
-                  id: generateId('plan'),
-                  ownerId,
-                  accountId: newAcc.id,
-                  description: item.description,
-                  amountMXN: item.amountMXN,
-                  amountMode: item.amountMode ?? 'remaining',
-                  totalMonths: item.totalMonths,
-                  remainingMonths: item.remainingMonths,
-                  firstNextDueDate: buildNextDueISOForCard(newAcc.paymentDueDay),
-                  purchaseDate: todayISO,
-                })
-              )
-          : [];
+      const defaultCatId =
+        rawDb.categories.find((c) => c.type === 'expense' || c.type === 'both')?.id ?? 'cat_other';
+      const { extraTransactions, extraPlans } = buildHistoricalRecordsForCard(
+        newAcc,
+        ownerId,
+        initialMsiItems,
+        defaultCatId
+      );
 
       commit((prev) => ({
         ...prev,
         accounts: [...prev.accounts, newAcc],
+        transactions:
+          extraTransactions.length > 0
+            ? [...extraTransactions, ...prev.transactions]
+            : prev.transactions,
         installmentPlans:
           extraPlans.length > 0 ? [...extraPlans, ...prev.installmentPlans] : prev.installmentPlans,
       }));
+      const totalAdded = Math.max(extraPlans.length, extraTransactions.length);
       notify(
-        extraPlans.length > 0
-          ? `Cuenta "${newAcc.name}" creada con ${extraPlans.length} plan(es) MSI previos sin duplicar deuda.`
+        totalAdded > 0
+          ? `Cuenta "${newAcc.name}" creada con ${totalAdded} movimiento(s)/promoción(es) y saldo calculado automáticamente.`
           : `Cuenta "${newAcc.name}" creada.`
       );
       return newAcc;
     },
-    [commit, defaultOwnerId, notify]
+    [commit, defaultOwnerId, notify, rawDb.categories]
   );
 
   const updateAccount = useCallback(
     (account: Account, initialMsiItems?: InitialMsiDraft[]) => {
-      const todayISO = getMexicoCityTodayISO();
-      const extraPlans: InstallmentPlan[] =
-        account.type === 'credit' && initialMsiItems && initialMsiItems.length > 0
-          ? initialMsiItems
-              .filter((item) => item.amountMXN > 0 && item.totalMonths >= 1 && item.remainingMonths >= 1)
-              .map((item) =>
-                createPreExistingMsiPlan({
-                  id: generateId('plan'),
-                  ownerId: account.ownerId || defaultOwnerId,
-                  accountId: account.id,
-                  description: item.description,
-                  amountMXN: item.amountMXN,
-                  amountMode: item.amountMode ?? 'remaining',
-                  totalMonths: item.totalMonths,
-                  remainingMonths: item.remainingMonths,
-                  firstNextDueDate: buildNextDueISOForCard(account.paymentDueDay),
-                  purchaseDate: todayISO,
-                })
-              )
-          : [];
+      const defaultCatId =
+        rawDb.categories.find((c) => c.type === 'expense' || c.type === 'both')?.id ?? 'cat_other';
+      const { extraTransactions, extraPlans } = buildHistoricalRecordsForCard(
+        account,
+        account.ownerId || defaultOwnerId,
+        initialMsiItems,
+        defaultCatId
+      );
 
       commit((prev) => ({
         ...prev,
         accounts: prev.accounts.map((a) => (a.id === account.id ? account : a)),
+        transactions:
+          extraTransactions.length > 0
+            ? [...extraTransactions, ...prev.transactions]
+            : prev.transactions,
         installmentPlans:
           extraPlans.length > 0 ? [...extraPlans, ...prev.installmentPlans] : prev.installmentPlans,
       }));
+      const totalAdded = Math.max(extraPlans.length, extraTransactions.length);
       notify(
-        extraPlans.length > 0
-          ? `Cuenta "${account.name}" actualizada y ${extraPlans.length} plan(es) MSI previos agregados.`
+        totalAdded > 0
+          ? `Cuenta "${account.name}" actualizada y ${totalAdded} movimiento(s)/promoción(es) agregado(s).`
           : `Cuenta "${account.name}" actualizada.`
       );
     },
-    [commit, defaultOwnerId, notify]
+    [commit, defaultOwnerId, notify, rawDb.categories]
   );
 
   const deleteAccount = useCallback(
@@ -2215,19 +2375,45 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
         : txInput.ownerId || srcAcc?.ownerId || defaultOwnerId;
       let newPlan: InstallmentPlan | null = null;
 
-      const promoModality = txInput.promotion?.paymentModality ?? txInput.promotion?.kind;
-      if (
-        txInput.type === 'expense' &&
-        txInput.promotion &&
+      const promo = txInput.promotion;
+      const promoModality = promo?.paymentModality ?? promo?.kind;
+      const isPayUntilActive = Boolean(promo?.payUntilEnabled && promo?.payUntilDate);
+      const isMultiInstallment =
         (promoModality === 'msi' ||
           promoModality === 'deferred_interest' ||
           promoModality === 'deferred_fee') &&
-        (txInput.promotion.months ?? 0) > 1
-      ) {
+        (promo?.months ?? 0) > 1;
+      const isOneTimeDeferred = promoModality === 'one_time' && isPayUntilActive;
+
+      if (txInput.type === 'expense' && promo && (isMultiInstallment || isOneTimeDeferred)) {
         const planId = generateId('plan');
-        const firstDate = txInput.promotion.firstChargeDate || addMonthsISO(txInput.date, 1);
-        const instantDiscount = Math.max(0, txInput.promotion.discountMXN ?? 0);
+        const defaultFirstDate =
+          srcAcc?.type === 'credit'
+            ? computeFirstChargeDateForCard({
+                purchaseDate: txInput.date,
+                cutoffDay: srcAcc.cutoffDay,
+                paymentDueDay: srcAcc.paymentDueDay,
+                payUntilEnabled: isPayUntilActive,
+                payUntilDate: promo.payUntilDate,
+              })
+            : isPayUntilActive && promo.payUntilDate
+              ? promo.payUntilDate
+              : addMonthsISO(txInput.date, 1);
+
+        const firstDate =
+          isPayUntilActive && promo.payUntilDate
+            ? promo.payUntilDate
+            : promo.firstChargeDate || defaultFirstDate;
+
+        const instantDiscount = Math.max(0, promo.discountMXN ?? 0);
         const financedPrincipal = Math.max(0, round2(txInput.amountMXN - instantDiscount));
+        const payUntilLabel = isPayUntilActive
+          ? promo.payUntilLabel || formatPayUntilLabel(promo.payUntilDate)
+          : undefined;
+        const planKind: InstallmentPlan['kind'] = isOneTimeDeferred
+          ? 'one_time_deferred'
+          : (promoModality as 'msi' | 'deferred_interest' | 'deferred_fee');
+
         newPlan = {
           ...createInstallmentPlan({
             id: planId,
@@ -2235,19 +2421,24 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
             accountId: txInput.accountId,
             description: txInput.description,
             merchant: txInput.merchant,
-            kind: promoModality,
+            kind: planKind,
             originalAmountMXN: financedPrincipal,
-            totalMonths: txInput.promotion.months!,
+            totalMonths: isOneTimeDeferred ? 1 : promo.months!,
             annualInterestRate:
-              promoModality === 'deferred_interest'
-                ? (txInput.promotion.annualInterestRate ?? 0)
-                : 0,
+              planKind === 'deferred_interest' ? (promo.annualInterestRate ?? 0) : 0,
             openingFeeMXN:
-              promoModality === 'deferred_interest' || promoModality === 'deferred_fee'
-                ? (txInput.promotion.openingFeeMXN ?? 0)
+              planKind === 'deferred_interest' || planKind === 'deferred_fee'
+                ? (promo.openingFeeMXN ?? 0)
                 : 0,
+            feeBaseMXN: promo.feeBaseMXN,
+            feeIvaPct: promo.feeIvaPct,
+            feeIVAMXN: promo.feeIVAMXN,
             purchaseDate: txInput.date,
             firstChargeDate: firstDate,
+            payUntilDate: isPayUntilActive ? promo.payUntilDate : undefined,
+            payUntilLabel,
+            promoSummary: promo.promoLabel,
+            expectedBenefitMXN: promo.expectedCashbackMXN,
           }),
           ownerId: resolvedOwnerId,
         };
@@ -2265,6 +2456,7 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
               totalFinancialCostMXN: newPlan.totalFinancialCostMXN,
               totalInterestMXN: round2(newPlan.totalFinancialCostMXN - newPlan.openingFeeMXN),
               firstChargeDate: newPlan.firstChargeDate,
+              payUntilLabel: newPlan.payUntilLabel ?? txInput.promotion?.payUntilLabel,
             }
           : txInput.promotion,
         createdAt: new Date().toISOString(),
@@ -2278,7 +2470,9 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
       notify(
         newPlan
-          ? `Movimiento registrado con tabla de ${newPlan.totalMonths} mensualidades.`
+          ? newPlan.kind === 'one_time_deferred'
+            ? `Movimiento diferido registrado (${newPlan.payUntilLabel || 'Pagar hasta fecha elegida'}).`
+            : `Movimiento registrado con tabla de ${newPlan.totalMonths} mensualidades${newPlan.payUntilLabel ? ` (${newPlan.payUntilLabel})` : ''}.`
           : fullTx.esTransferenciaInterna
             ? 'Transferencia interna entre miembros de KUX registrada.'
             : 'Movimiento registrado correctamente.'
@@ -2294,23 +2488,33 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
         let nextPlans = prev.installmentPlans.filter((p) => p.transactionId !== updated.id);
         let nextTx = { ...updated };
 
-        const updModality = updated.promotion?.paymentModality ?? updated.promotion?.kind;
-        if (
-          updated.type === 'expense' &&
-          updated.promotion &&
+        const promo = updated.promotion;
+        const updModality = promo?.paymentModality ?? promo?.kind;
+        const isPayUntilActive = Boolean(promo?.payUntilEnabled && promo?.payUntilDate);
+        const isMultiInstallment =
           (updModality === 'msi' ||
             updModality === 'deferred_interest' ||
             updModality === 'deferred_fee') &&
-          (updated.promotion.months ?? 0) > 1
-        ) {
+          (promo?.months ?? 0) > 1;
+        const isOneTimeDeferred = updModality === 'one_time' && isPayUntilActive;
+
+        if (updated.type === 'expense' && promo && (isMultiInstallment || isOneTimeDeferred)) {
           const existingPlan = prev.installmentPlans.find((p) => p.transactionId === updated.id);
           const planId = existingPlan?.id ?? generateId('plan');
           const firstDate =
-            updated.promotion.firstChargeDate ||
-            existingPlan?.firstChargeDate ||
-            addMonthsISO(updated.date, 1);
-          const instantDiscount = Math.max(0, updated.promotion.discountMXN ?? 0);
+            isPayUntilActive && promo.payUntilDate
+              ? promo.payUntilDate
+              : promo.firstChargeDate ||
+                existingPlan?.firstChargeDate ||
+                addMonthsISO(updated.date, 1);
+          const instantDiscount = Math.max(0, promo.discountMXN ?? 0);
           const financedPrincipal = Math.max(0, round2(updated.amountMXN - instantDiscount));
+          const payUntilLabel = isPayUntilActive
+            ? promo.payUntilLabel || formatPayUntilLabel(promo.payUntilDate)
+            : undefined;
+          const planKind: InstallmentPlan['kind'] = isOneTimeDeferred
+            ? 'one_time_deferred'
+            : (updModality as 'msi' | 'deferred_interest' | 'deferred_fee');
 
           const rebuilt: InstallmentPlan = {
             ...createInstallmentPlan({
@@ -2319,19 +2523,24 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
               accountId: updated.accountId,
               description: updated.description,
               merchant: updated.merchant,
-              kind: updModality,
+              kind: planKind,
               originalAmountMXN: financedPrincipal,
-              totalMonths: updated.promotion.months!,
+              totalMonths: isOneTimeDeferred ? 1 : promo.months!,
               annualInterestRate:
-                updModality === 'deferred_interest'
-                  ? (updated.promotion.annualInterestRate ?? 0)
-                  : 0,
+                planKind === 'deferred_interest' ? (promo.annualInterestRate ?? 0) : 0,
               openingFeeMXN:
-                updModality === 'deferred_interest' || updModality === 'deferred_fee'
-                  ? (updated.promotion.openingFeeMXN ?? 0)
+                planKind === 'deferred_interest' || planKind === 'deferred_fee'
+                  ? (promo.openingFeeMXN ?? 0)
                   : 0,
+              feeBaseMXN: promo.feeBaseMXN,
+              feeIvaPct: promo.feeIvaPct,
+              feeIVAMXN: promo.feeIVAMXN,
               purchaseDate: updated.date,
               firstChargeDate: firstDate,
+              payUntilDate: isPayUntilActive ? promo.payUntilDate : undefined,
+              payUntilLabel,
+              promoSummary: promo.promoLabel,
+              expectedBenefitMXN: promo.expectedCashbackMXN,
             }),
             ownerId: updated.ownerId || existingPlan?.ownerId || defaultOwnerId,
           };
@@ -2352,11 +2561,12 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
             ...updated,
             installmentPlanId: rebuilt.id,
             promotion: {
-              ...updated.promotion,
+              ...promo,
               monthlyPaymentMXN: rebuilt.monthlyPaymentMXN,
               totalFinancialCostMXN: rebuilt.totalFinancialCostMXN,
               totalInterestMXN: round2(rebuilt.totalFinancialCostMXN - rebuilt.openingFeeMXN),
               firstChargeDate: rebuilt.firstChargeDate,
+              payUntilLabel: rebuilt.payUntilLabel ?? promo.payUntilLabel,
             },
           };
         } else {
@@ -2371,7 +2581,7 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
       });
       notify('Movimiento actualizado.');
     },
-    [commit, notify]
+    [commit, defaultOwnerId, notify]
   );
 
   const deleteTransaction = useCallback(

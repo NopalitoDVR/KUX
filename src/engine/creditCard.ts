@@ -162,8 +162,16 @@ export function computeCreditCardSummary(
 
     if (tx.date > lastCutoffDate) {
       if (tx.type === 'expense' && tx.accountId === card.id) {
+        if (tx.historicalBalanceImpactMXN === 0) continue;
         const modality = tx.promotion?.paymentModality ?? tx.promotion?.kind;
-        if (
+        const isDeferredPayUntil = Boolean(
+          tx.promotion?.payUntilEnabled &&
+            tx.promotion?.payUntilDate &&
+            tx.promotion.payUntilDate > nextPaymentDueDate
+        );
+        if (isDeferredPayUntil) {
+          // Deferred via "Pagar hasta [mes]" — bills in its target future cycle, not immediately
+        } else if (
           modality === 'msi' ||
           modality === 'deferred_interest' ||
           modality === 'deferred_fee'
