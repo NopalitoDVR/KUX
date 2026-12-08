@@ -482,10 +482,10 @@ export function computeAccountBalanceMXN(
     }
   }
 
-  // Add active-cycle pending credit card annual fee (with IVA) directly into used debt
+  // Add active-cycle non-exempt credit card annual fee (with IVA) directly into used debt
   if (account.type === 'credit' && account.status !== 'closed') {
     const activeAnnualFee = getActiveCycleAnnualFee(account, asOfDate ?? getTodayISO());
-    if (activeAnnualFee && activeAnnualFee.affectsCurrentStatement) {
+    if (activeAnnualFee && activeAnnualFee.affectsUsedBalance) {
       debt = round2(debt + activeAnnualFee.totalMXN);
     }
   }

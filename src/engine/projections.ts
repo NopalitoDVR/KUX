@@ -400,14 +400,14 @@ export function compute12MonthProjectionAndSolvency(
       }
     }
 
-    // Credit card annual fees (including IVA) scheduled in this month (skipping paid/exempt or already-in-revolving current cycle)
+    // Credit card annual fees (including IVA) scheduled in this month (skipping exempt or already-in-revolving current cycle)
     let anualidadesTarjetas = 0;
     for (const card of creditCards) {
       if (card.status !== 'active') continue;
       const af = getCreditCardAnnualFeeForMonth(card, spec.month, spec.year);
-      if (!af || af.status === 'paid' || af.status === 'exempt') continue;
+      if (!af || af.status === 'exempt') continue;
       const activeAf = getActiveCycleAnnualFee(card, todayISO);
-      if (activeAf && activeAf.affectsCurrentStatement && activeAf.billingYear === spec.year) {
+      if (activeAf && activeAf.affectsUsedBalance && activeAf.billingYear === spec.year) {
         // Already included in current revolving debt balance — do not double count in month cashflow
         continue;
       }

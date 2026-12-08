@@ -2104,10 +2104,13 @@ export const AccountModal: React.FC<AccountModalProps> = ({
                       </div>
                       <p className="text-[11px] text-zinc-500 dark:text-zinc-400 truncate">
                         {annualFeeEnabled && annualFeeBreakdown.baseFeeMXN > 0
-                          ? `Activa · ${formatMXN(annualFeeBreakdown.totalFeeMXN)} con IVA · Cobro en ${
-                              MONTHS_FULL_ES[Math.max(0, Math.min(11, Number(annualFeeMonth) - 1))]
-                            }`
-                          : 'Opcional · Registra el cobro anual con IVA (16%) para calendario y proyecciones'}
+                          ? activeAnnualFeePreview?.isExempt
+                            ? `Exenta en este ciclo · ${formatMXN(annualFeeBreakdown.totalFeeMXN)} con IVA`
+                            : `${formatMXN(annualFeeBreakdown.totalFeeMXN)} con IVA · ${
+                                activeAnnualFeePreview?.cycleSummaryLabel ??
+                                `Cobro en ${MONTHS_FULL_ES[Math.max(0, Math.min(11, Number(annualFeeMonth) - 1))]}`
+                              }`
+                          : 'Opcional · Registra el cobro anual con IVA (16%) para saldo, calendario y proyecciones'}
                       </p>
                     </div>
                   </div>
@@ -2252,61 +2255,67 @@ export const AccountModal: React.FC<AccountModalProps> = ({
                             </div>
 
                             {activeAnnualFeePreview && (
-                              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#121215] px-3 py-2 text-[11px]">
-                                <div className="min-w-0">
-                                  <span className="font-medium text-zinc-900 dark:text-zinc-100">
-                                    Ciclo {activeAnnualFeePreview.billingYear} (cobro{' '}
-                                    {formatDateES(activeAnnualFeePreview.chargeDate)}):
-                                  </span>{' '}
-                                  {activeAnnualFeePreview.affectsCurrentStatement ? (
-                                    <span className="text-amber-600 dark:text-amber-400 font-medium">
-                                      Se suma al saldo usado y al PNGI del ciclo vigente
-                                    </span>
-                                  ) : activeAnnualFeePreview.status === 'paid' ? (
-                                    <span className="text-emerald-600 dark:text-emerald-400 font-medium">
-                                      Marcada como pagada
-                                    </span>
-                                  ) : activeAnnualFeePreview.status === 'exempt' ? (
-                                    <span className="text-zinc-500 font-medium">
-                                      Marcada como exenta
-                                    </span>
-                                  ) : (
-                                    <span className="text-zinc-500">
-                                      Programada para el próximo cobro anual
-                                    </span>
-                                  )}
+                              <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#121215] px-3 py-2.5 text-[11px]">
+                                <div className="min-w-0 space-y-0.5">
+                                  <div className="font-medium text-zinc-900 dark:text-zinc-100">
+                                    {activeAnnualFeePreview.isExempt ? (
+                                      <span className="text-emerald-600 dark:text-emerald-400">
+                                        Exenta en este ciclo ({activeAnnualFeePreview.billingYear})
+                                      </span>
+                                    ) : (
+                                      <span className="text-amber-600 dark:text-amber-400">
+                                        {activeAnnualFeePreview.cycleSummaryLabel}
+                                      </span>
+                                    )}
+                                  </div>
+                                  <div className="text-zinc-500 dark:text-zinc-400">
+                                    {activeAnnualFeePreview.isExempt
+                                      ? 'No se suma al saldo de la tarjeta ni al PNGI en este ciclo.'
+                                      : activeAnnualFeePreview.affectsUsedBalance &&
+                                          activeAnnualFeePreview.isPostCutoff
+                                        ? `Cobro ${formatDateES(activeAnnualFeePreview.chargeDate)} (post-corte) · Sumada al saldo total usado, sin afectar el PNGI del corte ya cerrado.`
+                                        : activeAnnualFeePreview.affectsCurrentPNGI
+                                          ? `Cobro ${formatDateES(activeAnnualFeePreview.chargeDate)} · Sumada al saldo total usado y al PNGI del corte vigente.`
+                                          : `Cobro programado el ${formatDateES(activeAnnualFeePreview.chargeDate)} · Incluida en calendario y proyecciones anuales.`}
+                                  </div>
                                 </div>
-                                <div className="flex items-center gap-1 shrink-0">
-                                  {(
-                                    [
-                                      { id: 'pending', label: 'Pendiente' },
-                                      { id: 'paid', label: 'Pagada' },
-                                      { id: 'exempt', label: 'Exenta' },
-                                    ] as const
-                                  ).map((opt) => (
-                                    <button
-                                      key={opt.id}
-                                      type="button"
-                                      onClick={() =>
-                                        setAnnualFeeSettledYears((prev) => ({
-                                          ...prev,
-                                          [String(activeAnnualFeePreview.billingYear)]: opt.id,
-                                        }))
-                                      }
-                                      className={`rounded border px-2 py-0.5 text-[10px] font-medium transition-colors ${
-                                        activeAnnualFeePreview.status === opt.id
-                                          ? opt.id === 'pending'
-                                            ? 'border-amber-500 bg-amber-500/15 text-amber-700 dark:text-amber-300'
-                                            : opt.id === 'paid'
-                                              ? 'border-emerald-500 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
-                                              : 'border-zinc-500 bg-zinc-500/15 text-zinc-700 dark:text-zinc-200'
-                                          : 'border-zinc-200 dark:border-zinc-800 text-zinc-500 hover:border-zinc-400'
+                                <label className="inline-flex items-center gap-2 shrink-0 cursor-pointer select-none">
+                                  <span className="text-[11px] font-medium text-zinc-700 dark:text-zinc-300">
+                                    Exenta
+                                  </span>
+                                  <button
+                                    type="button"
+                                    role="switch"
+                                    aria-checked={activeAnnualFeePreview.isExempt}
+                                    aria-label="Marcar anualidad como exenta en este ciclo"
+                                    onClick={() =>
+                                      setAnnualFeeSettledYears((prev) => {
+                                        const yearKey = String(activeAnnualFeePreview.billingYear);
+                                        const next = { ...prev };
+                                        if (activeAnnualFeePreview.isExempt) {
+                                          delete next[yearKey];
+                                        } else {
+                                          next[yearKey] = 'exempt';
+                                        }
+                                        return next;
+                                      })
+                                    }
+                                    className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border-2 border-transparent transition-colors focus:outline-none focus:ring-2 focus:ring-emerald-500/40 ${
+                                      activeAnnualFeePreview.isExempt
+                                        ? 'bg-emerald-600'
+                                        : 'bg-zinc-300 dark:bg-zinc-700'
+                                    }`}
+                                  >
+                                    <span
+                                      aria-hidden="true"
+                                      className={`pointer-events-none inline-block h-4 w-4 transform rounded-full bg-white shadow-sm transition-transform ${
+                                        activeAnnualFeePreview.isExempt
+                                          ? 'translate-x-4'
+                                          : 'translate-x-0'
                                       }`}
-                                    >
-                                      {opt.label}
-                                    </button>
-                                  ))}
-                                </div>
+                                    />
+                                  </button>
+                                </label>
                               </div>
                             )}
                           </div>

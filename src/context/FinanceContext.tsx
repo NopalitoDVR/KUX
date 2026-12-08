@@ -2478,24 +2478,25 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
         ...prev,
         accounts: prev.accounts.map((acc) => {
           if (acc.id !== cardId || acc.type !== 'credit' || !acc.annualFee) return acc;
+          const nextSettled = { ...(acc.annualFee.settledYears ?? {}) };
+          if (status === 'exempt') {
+            nextSettled[String(billingYear)] = 'exempt';
+          } else {
+            delete nextSettled[String(billingYear)];
+          }
           return {
             ...acc,
             annualFee: {
               ...acc.annualFee,
-              settledYears: {
-                ...(acc.annualFee.settledYears ?? {}),
-                [String(billingYear)]: status,
-              },
+              settledYears: Object.keys(nextSettled).length > 0 ? nextSettled : undefined,
             },
           };
         }),
       }));
       notify(
-        status === 'paid'
-          ? `Anualidad ${billingYear} marcada como pagada; saldo y PNGI actualizados.`
-          : status === 'exempt'
-            ? `Anualidad ${billingYear} marcada como exenta; saldo y PNGI actualizados.`
-            : `Anualidad ${billingYear} marcada como pendiente e integrada al saldo y PNGI.`
+        status === 'exempt'
+          ? `Anualidad ${billingYear} marcada como exenta en este ciclo; saldo y PNGI actualizados.`
+          : `Exención retirada; anualidad ${billingYear} aplicada según fecha de corte.`
       );
     },
     [commit, notify]

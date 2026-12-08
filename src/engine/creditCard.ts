@@ -95,9 +95,7 @@ export function computeCreditCardSummary(
   const daysToPaymentDue = Math.max(0, diffDaysISO(referenceDate, nextPaymentDueDate));
 
   const activeAnnualFee = getActiveCycleAnnualFee(card, referenceDate);
-  const activeAnnualFeeMXN = activeAnnualFee?.affectsCurrentStatement
-    ? activeAnnualFee.totalMXN
-    : 0;
+  const activeAnnualFeeMXN = activeAnnualFee?.affectsUsedBalance ? activeAnnualFee.totalMXN : 0;
 
   const creditLimitMXN = round2(card.creditLimit * card.initialExchangeRate);
   const rawDebt = computeAccountBalanceMXN(card, transactions, referenceDate);
@@ -203,6 +201,12 @@ export function computeCreditCardSummary(
         paymentsSinceCutoffMXN = round2(paymentsSinceCutoffMXN + tx.amountMXN);
       }
     }
+  }
+
+  // If the annual fee occurred AFTER the last closed cutoff and is not exempt,
+  // it belongs to the NEXT cutoff statement (post-cutoff), NOT the already-closed cutoff's PNGI.
+  if (activeAnnualFee && activeAnnualFee.affectsUsedBalance && activeAnnualFee.isPostCutoff) {
+    postCutoffPurchasesMXN = round2(postCutoffPurchasesMXN + activeAnnualFee.totalMXN);
   }
 
   // Period balance at last cutoff = revolving balance before post-cutoff purchases + current cycle installment due

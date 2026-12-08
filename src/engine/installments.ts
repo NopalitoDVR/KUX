@@ -740,8 +740,26 @@ export interface ActiveCycleAnnualFeeInfo {
   ivaPct: number;
   totalMXN: number;
   status: AnnualFeeCycleStatus; // 'pending' | 'paid' | 'exempt'
+  isExempt: boolean;
   isBilledInActiveCycle: boolean;
+  /** True when billed strictly AFTER the last closed cutoff (adds to used balance, enters NEXT cutoff, NOT closed PNGI) */
+  isPostCutoff: boolean;
+  /** True when the annual fee adds to the card's total used balance right now */
+  affectsUsedBalance: boolean;
+  /** True when the annual fee belongs to the ALREADY CLOSED cutoff statement's PNGI */
+  affectsCurrentPNGI: boolean;
+  /** Alias for affectsUsedBalance for compatibility */
   affectsCurrentStatement: boolean;
+  /** Cutoff date of the statement this annual fee enters (YYYY-MM-DD) */
+  statementCutoffDate: string;
+  /** Payment due date of that statement (YYYY-MM-DD) */
+  statementDueDate: string;
+  /** Formatted cutoff label, e.g. "22 Dic" */
+  statementCutoffLabel: string;
+  /** Formatted payment month label, e.g. "Enero" */
+  paymentMonthLabel: string;
+  /** Informative summary, e.g. "Entra al corte del 22 Dic · Pago en Enero" */
+  cycleSummaryLabel: string;
 }
 
 function makeClampedAnnualISO(year: number, month1to12: number, day: number): string {
@@ -752,10 +770,58 @@ function makeClampedAnnualISO(year: number, month1to12: number, day: number): st
   return `${normalizedYear}-${String(normalizedMonth + 1).padStart(2, '0')}-${String(clampedDay).padStart(2, '0')}`;
 }
 
+function computeAnnualFeeStatementCycle(
+  chargeDate: string,
+  cutoffDay: number,
+  paymentDueDay: number
+): {
+  statementCutoffDate: string;
+  statementDueDate: string;
+  statementCutoffLabel: string;
+  paymentMonthLabel: string;
+  cycleSummaryLabel: string;
+} {
+  const [cY, cM, cD] = chargeDate.split('-').map(Number);
+  const safeCutoff = Math.max(1, Math.min(31, cutoffDay || 15));
+  const safeDue = Math.max(1, Math.min(31, paymentDueDay || 5));
+
+  // Charge on or before cutoff day enters that month's cutoff; strictly after enters NEXT month's cutoff.
+  const statementCutoffDate =
+    cD <= safeCutoff
+      ? makeClampedAnnualISO(cY, cM, safeCutoff)
+      : makeClampedAnnualISO(cY, cM + 1, safeCutoff);
+
+  const [scY, scM, scD] = statementCutoffDate.split('-').map(Number);
+  const statementDueDate =
+    safeDue >= safeCutoff
+      ? makeClampedAnnualISO(scY, scM, safeDue)
+      : makeClampedAnnualISO(scY, scM + 1, safeDue);
+
+  const [, sdM] = statementDueDate.split('-').map(Number);
+  const statementCutoffLabel = `${scD} ${MONTHS_SHORT_ES[Math.max(0, Math.min(11, scM - 1))]}`;
+  const paymentMonthLabel = MONTHS_FULL_ES[Math.max(0, Math.min(11, sdM - 1))];
+  const cycleSummaryLabel = `Entra al corte del ${statementCutoffLabel} · Pago en ${paymentMonthLabel}`;
+
+  return {
+    statementCutoffDate,
+    statementDueDate,
+    statementCutoffLabel,
+    paymentMonthLabel,
+    cycleSummaryLabel,
+  };
+}
+
 /**
- * Determines whether a credit card's annual fee (with IVA) has already occurred inside the
- * card's active billing cycle (from previous statement cycle start through referenceDate)
- * and has not been marked as paid or exempt.
+ * Evaluates a credit card's annual fee (with IVA) against the card's cutoff and payment due dates:
+ * - If not marked as 'exempt' and already billed within the active/unpaid statement window
+ *   (chargeDate <= referenceDate <= statementDueDate):
+ *   - Always sums into the card's total used balance (`affectsUsedBalance = true`).
+ *   - If billed AFTER the last closed cutoff (`chargeDate > lastCutoffDate`), it is classified as
+ *     post-cutoff (`isPostCutoff = true`, `affectsCurrentPNGI = false`) so it rolls into the next
+ *     cutoff statement instead of inflating the closed cutoff's PNGI.
+ *   - If billed ON OR BEFORE the last closed cutoff (`chargeDate <= lastCutoffDate`), it enters
+ *     both used balance and the closed cutoff's PNGI (`affectsCurrentPNGI = true`).
+ * - If marked as 'exempt', it does not affect balance or PNGI.
  */
 export function getActiveCycleAnnualFee(
   card: CreditAccount,
@@ -769,25 +835,27 @@ export function getActiveCycleAnnualFee(
   if (!refYear || !refMonth || !refDay) return null;
 
   const cutoffDay = Math.max(1, Math.min(31, card.cutoffDay || 15));
+  const paymentDueDay = Math.max(1, Math.min(31, card.paymentDueDay || 5));
   const lastCutoffDate =
     refDay >= cutoffDay
       ? makeClampedAnnualISO(refYear, refMonth, cutoffDay)
       : makeClampedAnnualISO(refYear, refMonth - 1, cutoffDay);
 
-  // Active billing cycle covers the statement currently pending payment (previous cutoff -> last cutoff)
-  // plus the current open cycle up to referenceDate (last cutoff -> referenceDate).
-  const [lcY, lcM] = lastCutoffDate.split('-').map(Number);
-  const activeCycleFloor = makeClampedAnnualISO(lcY, lcM - 1, cutoffDay);
-
   const chargeMonth = Math.max(1, Math.min(12, Math.round(af.chargeMonth || 1)));
-  const chargeDay = Math.max(1, Math.min(31, Math.round(af.chargeDay || 1)));
+  const chargeDay = Math.max(1, Math.min(31, Math.round(af.chargeDay || cutoffDay)));
 
-  // Check candidate years (previous year and current year) for cross-year billing cycles (e.g. Dec -> Jan)
+  // Check candidate years (current year and previous year for Dec -> Jan cross-year billing)
   const candidateYears = [refYear, refYear - 1];
   for (const billingYear of candidateYears) {
     const chargeDate = makeClampedAnnualISO(billingYear, chargeMonth, chargeDay);
-    if (chargeDate <= referenceDate && chargeDate > activeCycleFloor) {
-      const status: AnnualFeeCycleStatus = af.settledYears?.[String(billingYear)] ?? 'pending';
+    const cycle = computeAnnualFeeStatementCycle(chargeDate, cutoffDay, paymentDueDay);
+    if (chargeDate <= referenceDate && referenceDate <= cycle.statementDueDate) {
+      const rawStatus: AnnualFeeCycleStatus = af.settledYears?.[String(billingYear)] ?? 'pending';
+      const isExempt = rawStatus === 'exempt';
+      const isPostCutoff = chargeDate > lastCutoffDate;
+      const affectsUsedBalance = !isExempt;
+      const affectsCurrentPNGI = !isExempt && !isPostCutoff;
+
       return {
         chargeDate,
         billingYear,
@@ -795,18 +863,25 @@ export function getActiveCycleAnnualFee(
         ivaMXN: round2(af.ivaMXN),
         ivaPct: af.includeIVA ? af.ivaPct : 0,
         totalMXN: round2(af.totalWithIVAMXN),
-        status,
+        status: isExempt ? 'exempt' : 'pending',
+        isExempt,
         isBilledInActiveCycle: true,
-        affectsCurrentStatement: status === 'pending',
+        isPostCutoff,
+        affectsUsedBalance,
+        affectsCurrentPNGI,
+        affectsCurrentStatement: affectsUsedBalance,
+        ...cycle,
       };
     }
   }
 
-  // Upcoming annual fee (not yet billed in the active cycle)
+  // Upcoming annual fee (not yet billed as of referenceDate)
   const thisYearDate = makeClampedAnnualISO(refYear, chargeMonth, chargeDay);
   const nextBillingYear = thisYearDate > referenceDate ? refYear : refYear + 1;
   const nextChargeDate = makeClampedAnnualISO(nextBillingYear, chargeMonth, chargeDay);
-  const nextStatus: AnnualFeeCycleStatus = af.settledYears?.[String(nextBillingYear)] ?? 'pending';
+  const nextCycle = computeAnnualFeeStatementCycle(nextChargeDate, cutoffDay, paymentDueDay);
+  const nextRawStatus: AnnualFeeCycleStatus = af.settledYears?.[String(nextBillingYear)] ?? 'pending';
+  const nextIsExempt = nextRawStatus === 'exempt';
 
   return {
     chargeDate: nextChargeDate,
@@ -815,9 +890,14 @@ export function getActiveCycleAnnualFee(
     ivaMXN: round2(af.ivaMXN),
     ivaPct: af.includeIVA ? af.ivaPct : 0,
     totalMXN: round2(af.totalWithIVAMXN),
-    status: nextStatus,
+    status: nextIsExempt ? 'exempt' : 'pending',
+    isExempt: nextIsExempt,
     isBilledInActiveCycle: false,
+    isPostCutoff: false,
+    affectsUsedBalance: false,
+    affectsCurrentPNGI: false,
     affectsCurrentStatement: false,
+    ...nextCycle,
   };
 }
 
@@ -835,19 +915,29 @@ export function getCreditCardAnnualFeeForMonth(
   ivaPct: number;
   day: number;
   status: AnnualFeeCycleStatus;
+  cycleSummaryLabel: string;
 } | null {
   const af = card.annualFee;
   if (!af || !af.enabled || af.totalWithIVAMXN <= 0) return null;
   if (af.chargeMonth !== month1to12) return null;
-  const status: AnnualFeeCycleStatus =
+  const cutoffDay = Math.max(1, Math.min(31, card.cutoffDay || 15));
+  const paymentDueDay = Math.max(1, Math.min(31, card.paymentDueDay || 5));
+  const day = Math.max(1, Math.min(31, Math.round(af.chargeDay || cutoffDay)));
+  const rawStatus: AnnualFeeCycleStatus =
     year !== undefined ? af.settledYears?.[String(year)] ?? 'pending' : 'pending';
+  const status: AnnualFeeCycleStatus = rawStatus === 'exempt' ? 'exempt' : 'pending';
+  const refYear = year ?? Number(getTodayISO().slice(0, 4));
+  const chargeISO = makeClampedAnnualISO(refYear, month1to12, day);
+  const cycle = computeAnnualFeeStatementCycle(chargeISO, cutoffDay, paymentDueDay);
+
   return {
     totalMXN: round2(af.totalWithIVAMXN),
     baseMXN: round2(af.amountWithoutIVAMXN),
     ivaMXN: round2(af.ivaMXN),
     ivaPct: af.includeIVA ? af.ivaPct : 0,
-    day: Math.max(1, Math.min(31, af.chargeDay || 1)),
+    day,
     status,
+    cycleSummaryLabel: cycle.cycleSummaryLabel,
   };
 }
 

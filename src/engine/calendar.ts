@@ -225,12 +225,12 @@ export function computeMonthlyCalendarDetail(
         title: `Anualidad tarjeta · ${acc.name}`,
         subtitle:
           af.ivaMXN > 0
-            ? `${acc.bank} · Base ${formatMXN(af.baseMXN)} + IVA (${af.ivaPct}%) ${formatMXN(af.ivaMXN)}`
-            : `${acc.bank} · Anualidad sin IVA`,
+            ? `${acc.bank} · Base ${formatMXN(af.baseMXN)} + IVA (${af.ivaPct}%) ${formatMXN(af.ivaMXN)} · ${af.cycleSummaryLabel}`
+            : `${acc.bank} · ${af.cycleSummaryLabel}`,
         kind: 'annual_fee',
         amountMXN: af.totalMXN,
         cashflowImpactMXN: 0, // charged to card
-        statusLabel: af.status === 'paid' ? 'Pagada' : 'Anualidad pendiente',
+        statusLabel: 'Anualidad',
       });
     }
   }
