@@ -1,6 +1,10 @@
 import { CreditAccount, InstallmentPlan, Transaction } from '../types/finance';
 import { computeAccountBalanceMXN, getEffectiveExpenseChargeMXN } from './accounting';
-import { getInstallmentPlanStats } from './installments';
+import {
+  ActiveCycleAnnualFeeInfo,
+  getActiveCycleAnnualFee,
+  getInstallmentPlanStats,
+} from './installments';
 import { getTodayISO, round2 } from '../utils/format';
 
 export interface CreditCardSummary {
@@ -29,6 +33,9 @@ export interface CreditCardSummary {
   pendingBonusesMXN: number;
   creditedBonusesMXN: number;
   estimatedNetPaymentMXN: number;
+  // Active-cycle annual fee (real impact on revolving debt & PNGI when billed & pending)
+  activeAnnualFee: ActiveCycleAnnualFeeInfo | null;
+  activeAnnualFeeMXN: number;
 }
 
 function makeClampedISO(year: number, monthIndex0: number, day: number): string {
@@ -86,6 +93,11 @@ export function computeCreditCardSummary(
 
   const daysToNextCutoff = Math.max(0, diffDaysISO(referenceDate, nextCutoffDate));
   const daysToPaymentDue = Math.max(0, diffDaysISO(referenceDate, nextPaymentDueDate));
+
+  const activeAnnualFee = getActiveCycleAnnualFee(card, referenceDate);
+  const activeAnnualFeeMXN = activeAnnualFee?.affectsCurrentStatement
+    ? activeAnnualFee.totalMXN
+    : 0;
 
   const creditLimitMXN = round2(card.creditLimit * card.initialExchangeRate);
   const rawDebt = computeAccountBalanceMXN(card, transactions, referenceDate);
@@ -248,5 +260,7 @@ export function computeCreditCardSummary(
     pendingBonusesMXN,
     creditedBonusesMXN,
     estimatedNetPaymentMXN,
+    activeAnnualFee,
+    activeAnnualFeeMXN,
   };
 }

@@ -63,7 +63,7 @@ export const AccountsPage: React.FC<AccountsPageProps> = ({
   onPayLoan,
   onAdjustAccount,
 }) => {
-  const { db, profileMap } = useFinance();
+  const { db, profileMap, setCardAnnualFeeStatus } = useFinance();
   const [filterType, setFilterType] = useState<'all' | AccountType>('all');
 
   const creditSummaries = useMemo(() => {
@@ -277,20 +277,87 @@ export const AccountsPage: React.FC<AccountsPageProps> = ({
                         </div>
                       )}
                       {cs.card.annualFee?.enabled && cs.card.annualFee.totalWithIVAMXN > 0 && (
-                        <div className="mt-1 text-[11px] text-amber-600 dark:text-amber-400">
-                          Anualidad:{' '}
-                          <span className="font-mono font-semibold tabular-nums">
-                            {formatMXN(cs.card.annualFee.totalWithIVAMXN)}
-                          </span>{' '}
-                          <span className="text-zinc-500">
-                            (
-                            {cs.card.annualFee.includeIVA
-                              ? `${formatMXN(cs.card.annualFee.amountWithoutIVAMXN)} + ${cs.card.annualFee.ivaPct}% IVA`
-                              : 'sin IVA'}
-                            {' · '}cobro en{' '}
-                            {MONTHS_FULL_ES[Math.max(0, Math.min(11, cs.card.annualFee.chargeMonth - 1))]}
-                            {cs.card.annualFee.chargeDay ? ` día ${cs.card.annualFee.chargeDay}` : ''})
+                        <div className="mt-1.5 flex flex-wrap items-center gap-2 text-[11px]">
+                          <span
+                            className={
+                              cs.activeAnnualFee?.affectsCurrentStatement
+                                ? 'font-medium text-rose-600 dark:text-rose-400'
+                                : cs.activeAnnualFee?.status === 'paid' ||
+                                    cs.activeAnnualFee?.status === 'exempt'
+                                  ? 'text-emerald-600 dark:text-emerald-400'
+                                  : 'text-amber-600 dark:text-amber-400'
+                            }
+                          >
+                            Anualidad:{' '}
+                            <span className="font-mono font-semibold tabular-nums">
+                              {formatMXN(cs.card.annualFee.totalWithIVAMXN)}
+                            </span>{' '}
+                            <span className="text-zinc-500">
+                              (
+                              {cs.card.annualFee.includeIVA
+                                ? `${formatMXN(cs.card.annualFee.amountWithoutIVAMXN)} + ${cs.card.annualFee.ivaPct}% IVA`
+                                : 'sin IVA'}
+                              {' · '}
+                              {cs.activeAnnualFee?.affectsCurrentStatement
+                                ? `cargada en saldo y PNGI (${formatDateES(cs.activeAnnualFee.chargeDate)})`
+                                : cs.activeAnnualFee?.isBilledInActiveCycle &&
+                                    cs.activeAnnualFee.status === 'paid'
+                                  ? `pagada ${cs.activeAnnualFee.billingYear}`
+                                  : cs.activeAnnualFee?.isBilledInActiveCycle &&
+                                      cs.activeAnnualFee.status === 'exempt'
+                                    ? `exenta ${cs.activeAnnualFee.billingYear}`
+                                    : `cobro en ${MONTHS_FULL_ES[Math.max(0, Math.min(11, cs.card.annualFee.chargeMonth - 1))]}${cs.card.annualFee.chargeDay ? ` día ${cs.card.annualFee.chargeDay}` : ''}`}
+                              )
+                            </span>
                           </span>
+                          {cs.activeAnnualFee?.isBilledInActiveCycle && (
+                            <span className="inline-flex items-center gap-1">
+                              {cs.activeAnnualFee.status === 'pending' ? (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setCardAnnualFeeStatus(
+                                        cs.card.id,
+                                        cs.activeAnnualFee!.billingYear,
+                                        'paid'
+                                      )
+                                    }
+                                    className="rounded border border-emerald-500/40 bg-emerald-500/10 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20"
+                                  >
+                                    Marcar pagada
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setCardAnnualFeeStatus(
+                                        cs.card.id,
+                                        cs.activeAnnualFee!.billingYear,
+                                        'exempt'
+                                      )
+                                    }
+                                    className="rounded border border-zinc-300 dark:border-zinc-700 px-1.5 py-0.5 text-[10px] font-medium text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                                  >
+                                    Exentar
+                                  </button>
+                                </>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setCardAnnualFeeStatus(
+                                      cs.card.id,
+                                      cs.activeAnnualFee!.billingYear,
+                                      'pending'
+                                    )
+                                  }
+                                  className="rounded border border-amber-500/40 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-300 hover:bg-amber-500/20"
+                                >
+                                  Marcar pendiente
+                                </button>
+                              )}
+                            </span>
+                          )}
                         </div>
                       )}
                     </div>

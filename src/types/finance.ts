@@ -153,6 +153,8 @@ export interface CreditCardRewardsProgram {
   automationRule: CardRewardAutomationRule;
 }
 
+export type AnnualFeeCycleStatus = 'pending' | 'paid' | 'exempt';
+
 export interface CreditCardAnnualFee {
   enabled: boolean;
   amountWithoutIVAMXN: number;
@@ -161,7 +163,9 @@ export interface CreditCardAnnualFee {
   ivaMXN: number;
   totalWithIVAMXN: number;
   chargeMonth: number; // 1..12
-  chargeDay?: number; // 1..31 (optional, defaults to cutoffDay or 1)
+  chargeDay?: number; // 1..31 (optional, defaults to 1)
+  /** Status per billing year (e.g. { "2026": "paid" | "exempt" }). Missing = pending */
+  settledYears?: Record<string, AnnualFeeCycleStatus>;
 }
 
 export interface CreditAccount extends BaseAccount {
@@ -221,6 +225,9 @@ export interface LoanAccount extends BaseAccount {
 
 export interface InitialMsiDraft {
   id: string;
+  existingPlanId?: string;
+  existingTransactionId?: string;
+  categoryId?: string;
   description: string;
   merchant?: string;
   purchaseDate?: string; // YYYY-MM-DD
@@ -229,6 +236,8 @@ export interface InitialMsiDraft {
   paymentModality?: PaymentModality; // 'one_time' | 'msi' | 'deferred_interest' | 'deferred_fee'
   totalMonths: number;
   remainingMonths: number;
+  paidCountOverride?: number;
+  useManualProgress?: boolean;
   annualInterestRate?: number;
   feeType?: 'pct' | 'fixed';
   feeValue?: number; // comisión sin IVA (% o $ MXN)

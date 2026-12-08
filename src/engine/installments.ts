@@ -1,5 +1,6 @@
 import {
   Account,
+  AnnualFeeCycleStatus,
   CreditAccount,
   InitialMsiDraft,
   InstallmentEntry,
@@ -406,7 +407,9 @@ export function calculateHistoricalMovementPreview(
   const planKind: InstallmentPlan['kind'] =
     modality === 'one_time' ? 'one_time_deferred' : modality;
   const totalMonths =
-    planKind === 'one_time_deferred' ? 1 : Math.max(2, Math.round(Number(draft.totalMonths) || 6));
+    planKind === 'one_time_deferred'
+      ? 1
+      : Math.max(1, Math.min(72, Math.round(Number(draft.totalMonths) || 6)));
 
   const calc = calculateDeferredFinancing({
     principalMXN: financedPrincipalMXN,
@@ -418,14 +421,21 @@ export function calculateHistoricalMovementPreview(
         ? feeBreakdown.totalFeeMXN
         : 0,
     firstChargeDate,
-    // Mark installments whose due date is strictly before todayISO as already elapsed/paid
     markPaidThroughDate: undefined,
     spreadFeeAcrossInstallments: planKind === 'deferred_fee',
   });
 
-  // Mark installments strictly prior to todayISO as paid (elapsed)
-  const entries: InstallmentEntry[] = calc.entries.map((entry) => {
-    const isPaid = entry.dueDate < todayISO;
+  // Mark installments paid either by manual override or strictly prior to todayISO
+  const hasManualPaidOverride =
+    Boolean(draft.useManualProgress) &&
+    draft.paidCountOverride !== undefined &&
+    Number.isFinite(Number(draft.paidCountOverride));
+  const clampedManualPaid = hasManualPaidOverride
+    ? Math.max(0, Math.min(totalMonths, Math.round(Number(draft.paidCountOverride))))
+    : 0;
+
+  const entries: InstallmentEntry[] = calc.entries.map((entry, idx) => {
+    const isPaid = hasManualPaidOverride ? idx < clampedManualPaid : entry.dueDate < todayISO;
     return {
       ...entry,
       status: isPaid ? 'paid' : 'pending',
@@ -722,22 +732,122 @@ export function computeMonthlyStackedInstallments(
   });
 }
 
+export interface ActiveCycleAnnualFeeInfo {
+  chargeDate: string; // YYYY-MM-DD
+  billingYear: number;
+  baseMXN: number;
+  ivaMXN: number;
+  ivaPct: number;
+  totalMXN: number;
+  status: AnnualFeeCycleStatus; // 'pending' | 'paid' | 'exempt'
+  isBilledInActiveCycle: boolean;
+  affectsCurrentStatement: boolean;
+}
+
+function makeClampedAnnualISO(year: number, month1to12: number, day: number): string {
+  const normalizedYear = year + Math.floor((month1to12 - 1) / 12);
+  const normalizedMonth = (((month1to12 - 1) % 12) + 12) % 12;
+  const maxDay = new Date(normalizedYear, normalizedMonth + 1, 0).getDate();
+  const clampedDay = Math.max(1, Math.min(day, maxDay));
+  return `${normalizedYear}-${String(normalizedMonth + 1).padStart(2, '0')}-${String(clampedDay).padStart(2, '0')}`;
+}
+
 /**
- * Helper to compute credit card annual fee for a specific month (1..12).
+ * Determines whether a credit card's annual fee (with IVA) has already occurred inside the
+ * card's active billing cycle (from previous statement cycle start through referenceDate)
+ * and has not been marked as paid or exempt.
+ */
+export function getActiveCycleAnnualFee(
+  card: CreditAccount,
+  referenceDate: string = getTodayISO()
+): ActiveCycleAnnualFeeInfo | null {
+  const af = card.annualFee;
+  if (!af || !af.enabled || af.totalWithIVAMXN <= 0) return null;
+  if (card.status === 'closed') return null;
+
+  const [refYear, refMonth, refDay] = referenceDate.split('-').map(Number);
+  if (!refYear || !refMonth || !refDay) return null;
+
+  const cutoffDay = Math.max(1, Math.min(31, card.cutoffDay || 15));
+  const lastCutoffDate =
+    refDay >= cutoffDay
+      ? makeClampedAnnualISO(refYear, refMonth, cutoffDay)
+      : makeClampedAnnualISO(refYear, refMonth - 1, cutoffDay);
+
+  // Active billing cycle covers the statement currently pending payment (previous cutoff -> last cutoff)
+  // plus the current open cycle up to referenceDate (last cutoff -> referenceDate).
+  const [lcY, lcM] = lastCutoffDate.split('-').map(Number);
+  const activeCycleFloor = makeClampedAnnualISO(lcY, lcM - 1, cutoffDay);
+
+  const chargeMonth = Math.max(1, Math.min(12, Math.round(af.chargeMonth || 1)));
+  const chargeDay = Math.max(1, Math.min(31, Math.round(af.chargeDay || 1)));
+
+  // Check candidate years (previous year and current year) for cross-year billing cycles (e.g. Dec -> Jan)
+  const candidateYears = [refYear, refYear - 1];
+  for (const billingYear of candidateYears) {
+    const chargeDate = makeClampedAnnualISO(billingYear, chargeMonth, chargeDay);
+    if (chargeDate <= referenceDate && chargeDate > activeCycleFloor) {
+      const status: AnnualFeeCycleStatus = af.settledYears?.[String(billingYear)] ?? 'pending';
+      return {
+        chargeDate,
+        billingYear,
+        baseMXN: round2(af.amountWithoutIVAMXN),
+        ivaMXN: round2(af.ivaMXN),
+        ivaPct: af.includeIVA ? af.ivaPct : 0,
+        totalMXN: round2(af.totalWithIVAMXN),
+        status,
+        isBilledInActiveCycle: true,
+        affectsCurrentStatement: status === 'pending',
+      };
+    }
+  }
+
+  // Upcoming annual fee (not yet billed in the active cycle)
+  const thisYearDate = makeClampedAnnualISO(refYear, chargeMonth, chargeDay);
+  const nextBillingYear = thisYearDate > referenceDate ? refYear : refYear + 1;
+  const nextChargeDate = makeClampedAnnualISO(nextBillingYear, chargeMonth, chargeDay);
+  const nextStatus: AnnualFeeCycleStatus = af.settledYears?.[String(nextBillingYear)] ?? 'pending';
+
+  return {
+    chargeDate: nextChargeDate,
+    billingYear: nextBillingYear,
+    baseMXN: round2(af.amountWithoutIVAMXN),
+    ivaMXN: round2(af.ivaMXN),
+    ivaPct: af.includeIVA ? af.ivaPct : 0,
+    totalMXN: round2(af.totalWithIVAMXN),
+    status: nextStatus,
+    isBilledInActiveCycle: false,
+    affectsCurrentStatement: false,
+  };
+}
+
+/**
+ * Helper to compute credit card annual fee for a specific month (1..12) and optional year.
  */
 export function getCreditCardAnnualFeeForMonth(
   card: CreditAccount,
-  month1to12: number
-): { totalMXN: number; baseMXN: number; ivaMXN: number; ivaPct: number; day: number } | null {
+  month1to12: number,
+  year?: number
+): {
+  totalMXN: number;
+  baseMXN: number;
+  ivaMXN: number;
+  ivaPct: number;
+  day: number;
+  status: AnnualFeeCycleStatus;
+} | null {
   const af = card.annualFee;
   if (!af || !af.enabled || af.totalWithIVAMXN <= 0) return null;
   if (af.chargeMonth !== month1to12) return null;
+  const status: AnnualFeeCycleStatus =
+    year !== undefined ? af.settledYears?.[String(year)] ?? 'pending' : 'pending';
   return {
     totalMXN: round2(af.totalWithIVAMXN),
     baseMXN: round2(af.amountWithoutIVAMXN),
     ivaMXN: round2(af.ivaMXN),
     ivaPct: af.includeIVA ? af.ivaPct : 0,
-    day: Math.max(1, Math.min(31, af.chargeDay || card.cutoffDay || 1)),
+    day: Math.max(1, Math.min(31, af.chargeDay || 1)),
+    status,
   };
 }
 

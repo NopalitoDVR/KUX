@@ -4,6 +4,7 @@ import {
   InvestmentAccount,
   Transaction,
 } from '../types/finance';
+import { getActiveCycleAnnualFee } from './installments';
 import { getTodayISO, round2 } from '../utils/format';
 
 /**
@@ -478,6 +479,14 @@ export function computeAccountBalanceMXN(
         break;
       default:
         break;
+    }
+  }
+
+  // Add active-cycle pending credit card annual fee (with IVA) directly into used debt
+  if (account.type === 'credit' && account.status !== 'closed') {
+    const activeAnnualFee = getActiveCycleAnnualFee(account, asOfDate ?? getTodayISO());
+    if (activeAnnualFee && activeAnnualFee.affectsCurrentStatement) {
+      debt = round2(debt + activeAnnualFee.totalMXN);
     }
   }
 

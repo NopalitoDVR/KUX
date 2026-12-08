@@ -9,6 +9,7 @@ import React, {
 } from 'react';
 import {
   Account,
+  AnnualFeeCycleStatus,
   AuthProviderKind,
   AutomationOccurrence,
   AutomationRule,
@@ -258,13 +259,22 @@ interface FinanceContextValue {
   importBackupJSON: (rawJSON: string) => void;
   exportBackupJSON: () => string;
 
-  // Accounts CRUD (credit cards may include initial pre-existing MSI drafts)
+  // Accounts CRUD (credit cards may include initial/existing MSI & movement drafts)
   addAccount: (
     account: Omit<Account, 'id' | 'createdAt'>,
     initialMsiItems?: InitialMsiDraft[]
   ) => Account;
-  updateAccount: (account: Account, initialMsiItems?: InitialMsiDraft[]) => void;
+  updateAccount: (
+    account: Account,
+    initialMsiItems?: InitialMsiDraft[],
+    syncMeta?: { managedPlanIds: string[]; managedTransactionIds: string[] }
+  ) => void;
   deleteAccount: (accountId: string) => void;
+  setCardAnnualFeeStatus: (
+    cardId: string,
+    billingYear: number,
+    status: AnnualFeeCycleStatus
+  ) => void;
 
   // Transactions CRUD
   addTransaction: (
@@ -294,7 +304,8 @@ interface FinanceContextValue {
 
   // Installments
   toggleInstallmentEntryStatus: (planId: string, installmentNumber: number) => void;
-  deleteInstallmentPlan: (planId: string) => void;
+  updateInstallmentPlan: (planId: string, draft: InitialMsiDraft) => void;
+  deleteInstallmentPlan: (planId: string, deleteLinkedTransaction?: boolean) => void;
 
   // Categories
   addCategory: (cat: Omit<Category, 'id'>) => Category;
@@ -2100,6 +2111,195 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
     return `${ny}-${String(nm + 1).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
   };
 
+  const buildCardMovementRecord = (
+    card: Account,
+    ownerId: string,
+    item: InitialMsiDraft,
+    defaultCategoryId: string,
+    existing?: { tx?: Transaction; plan?: InstallmentPlan }
+  ): { tx: Transaction | null; plan: InstallmentPlan | null } => {
+    if (card.type !== 'credit' || (Number(item.amountMXN) || 0) <= 0) {
+      return { tx: null, plan: null };
+    }
+    const todayISO = getMexicoCityTodayISO();
+
+    // Legacy simple MSI draft without purchaseDate/paymentModality
+    if (!item.purchaseDate && !item.paymentModality && !existing?.plan && !existing?.tx) {
+      if (item.totalMonths >= 1 && item.remainingMonths >= 1) {
+        return {
+          tx: null,
+          plan: createPreExistingMsiPlan({
+            id: item.existingPlanId || generateId('plan'),
+            ownerId,
+            accountId: card.id,
+            description: item.description,
+            amountMXN: item.amountMXN,
+            amountMode: item.amountMode ?? 'remaining',
+            totalMonths: item.totalMonths,
+            remainingMonths: item.remainingMonths,
+            firstNextDueDate: buildNextDueISOForCard(card.paymentDueDay),
+            purchaseDate: todayISO,
+          }),
+        };
+      }
+      return { tx: null, plan: null };
+    }
+
+    const preview = calculateHistoricalMovementPreview(
+      item,
+      { cutoffDay: card.cutoffDay, paymentDueDay: card.paymentDueDay },
+      todayISO
+    );
+    if (!preview.valid) return { tx: null, plan: null };
+
+    const oldTx = existing?.tx;
+    const oldPlan = existing?.plan;
+    const txId = oldTx?.id || item.existingTransactionId || generateId('tx');
+    const planId = preview.createsPlan
+      ? oldPlan?.id || item.existingPlanId || generateId('plan')
+      : undefined;
+    const modality = item.paymentModality ?? 'msi';
+    const payUntilEnabled = Boolean(item.payUntilEnabled && item.payUntilDate);
+    const promoParts: string[] = [];
+    if (preview.payUntilLabel) promoParts.push(preview.payUntilLabel);
+    if (modality === 'msi') promoParts.push(`${preview.totalMonths} MSI`);
+    else if (modality === 'deferred_interest')
+      promoParts.push(`${preview.totalMonths}m (${item.annualInterestRate ?? 0}% anual)`);
+    else if (modality === 'deferred_fee')
+      promoParts.push(
+        `${preview.totalMonths}m c/comisión${preview.feeBreakdown.includeIVA ? ` + IVA ${preview.feeBreakdown.ivaPct}%` : ''}`
+      );
+    if (preview.expectedBankBonusMXN > 0) promoParts.push(`Bonif. ${item.bankBonusPct}%`);
+    if (preview.expectedCashbackMXN > 0) promoParts.push(`Cashback ${item.cashbackPct}%`);
+    if (preview.instantDiscountMXN > 0) promoParts.push(`Desc. ${formatMXN(preview.instantDiscountMXN)}`);
+    if ((item.pointsEarned ?? 0) > 0) promoParts.push(`${item.pointsEarned} pts`);
+    const promoSummary = item.promoLabel?.trim() || promoParts.join(' + ') || 'Movimiento en tarjeta';
+
+    const nextPlan: InstallmentPlan | null =
+      preview.createsPlan && preview.planKind && planId
+        ? {
+            id: planId,
+            ownerId: oldPlan?.ownerId || ownerId,
+            transactionId: txId,
+            accountId: card.id,
+            description: item.description.trim() || 'Movimiento / promoción en tarjeta',
+            merchant: item.merchant?.trim() || card.name,
+            kind: preview.planKind,
+            isPreExistingInitial: oldPlan?.isPreExistingInitial ?? preview.paidCount > 0,
+            originalAmountMXN: preview.financedPrincipalMXN,
+            totalFinancialCostMXN: preview.totalFinancialCostMXN,
+            totalPayableMXN: preview.totalPayableMXN,
+            monthlyPaymentMXN: preview.monthlyPaymentMXN,
+            totalMonths: preview.totalMonths,
+            annualInterestRate:
+              preview.planKind === 'deferred_interest'
+                ? Math.max(0, Number(item.annualInterestRate) || 0)
+                : 0,
+            openingFeeMXN: preview.feeBreakdown.totalFeeMXN,
+            feeBaseMXN: preview.feeBreakdown.baseFeeMXN,
+            feeIvaPct: preview.feeBreakdown.ivaPct,
+            feeIVAMXN: preview.feeBreakdown.ivaMXN,
+            purchaseDate: item.purchaseDate || todayISO,
+            firstChargeDate: preview.firstChargeDate,
+            lastChargeDate: preview.lastChargeDate,
+            payUntilDate: payUntilEnabled ? item.payUntilDate : undefined,
+            payUntilLabel: preview.payUntilLabel || undefined,
+            promoSummary,
+            expectedBenefitMXN: preview.totalExpectedBenefitMXN,
+            entries: preview.entries,
+          }
+        : null;
+
+    // Determine balance impact:
+    // - If user excluded from balance (already inside initialDebt), impact is 0.
+    // - If this is a multi-installment / historical import / edited plan with elapsed paid quotas,
+    //   use exact remainingBalanceMXN so already-paid quotas are never double-counted.
+    // - If it's a normal regular 1-time purchase created via TransactionsPage, keep standard expense charge.
+    const isRegularNonPlanTx = Boolean(oldTx && !oldTx.isHistoricalImport && !nextPlan);
+    const balanceImpact: number | undefined =
+      item.includeInCardBalance === false
+        ? 0
+        : isRegularNonPlanTx
+          ? undefined
+          : preview.remainingBalanceMXN;
+
+    const prevPromo = oldTx?.promotion;
+    const nextTx: Transaction = {
+      id: txId,
+      ownerId: oldTx?.ownerId || ownerId,
+      type: 'expense',
+      description: item.description.trim() || 'Movimiento en tarjeta',
+      amountOriginal: preview.originalAmountMXN,
+      currency: oldTx?.currency ?? 'MXN',
+      exchangeRate: oldTx?.exchangeRate ?? 1,
+      amountMXN: preview.originalAmountMXN,
+      date: item.purchaseDate || todayISO,
+      categoryId: item.categoryId || oldTx?.categoryId || defaultCategoryId,
+      accountId: card.id,
+      paymentMethod: oldTx?.paymentMethod || 'Tarjeta de crédito',
+      merchant: item.merchant?.trim() || card.name,
+      notes:
+        oldTx?.notes && !oldTx.isHistoricalImport
+          ? oldTx.notes
+          : preview.paidCount > 0
+            ? `Capturado desde configuración de tarjeta (${preview.paidCount}/${preview.totalMonths} cuotas pagadas; saldo remanente ${formatMXN(preview.remainingBalanceMXN)}).`
+            : 'Capturado desde configuración de tarjeta.',
+      tags: oldTx?.tags?.length ? oldTx.tags : ['tarjeta', 'historico'],
+      status: oldTx?.status ?? 'confirmed',
+      installmentPlanId: nextPlan?.id,
+      isHistoricalImport: oldTx ? oldTx.isHistoricalImport : true,
+      historicalBalanceImpactMXN: balanceImpact,
+      promotion: {
+        kind: modality,
+        paymentModality: modality,
+        bankPromotionId: prevPromo?.bankPromotionId,
+        months: preview.createsPlan ? preview.totalMonths : 1,
+        annualInterestRate:
+          modality === 'deferred_interest' ? Math.max(0, Number(item.annualInterestRate) || 0) : 0,
+        openingFeePct: item.feeType === 'pct' ? Math.max(0, Number(item.feeValue) || 0) : undefined,
+        feeBaseMXN: preview.feeBreakdown.baseFeeMXN,
+        openingFeeMXN: preview.feeBreakdown.totalFeeMXN,
+        feeType: item.feeType ?? 'pct',
+        feeIncludeIVA: preview.feeBreakdown.includeIVA,
+        feeIvaPct: preview.feeBreakdown.ivaPct,
+        feeIVAMXN: preview.feeBreakdown.ivaMXN,
+        totalInterestMXN: preview.totalInterestMXN,
+        totalFinancialCostMXN: preview.totalFinancialCostMXN,
+        monthlyPaymentMXN: preview.monthlyPaymentMXN,
+        firstChargeDate: preview.firstChargeDate,
+        payUntilEnabled,
+        payUntilDate: payUntilEnabled ? item.payUntilDate : undefined,
+        payUntilLabel: preview.payUntilLabel || undefined,
+        bankBonusPct: item.bankBonusPct || undefined,
+        bankBonusCapMXN: item.bankBonusCapMXN || undefined,
+        bankBonusMXN: preview.expectedBankBonusMXN || undefined,
+        cashbackPct: item.cashbackPct || undefined,
+        cashbackCapMXN: item.cashbackCapMXN || undefined,
+        cashbackMXN: preview.expectedCashbackMXN || undefined,
+        discountType: preview.instantDiscountMXN > 0 ? item.discountType ?? 'mxn' : undefined,
+        discountPct:
+          preview.instantDiscountMXN > 0 && item.discountType === 'pct'
+            ? item.discountValue
+            : undefined,
+        discountMXN: preview.instantDiscountMXN || undefined,
+        expectedCashbackMXN: preview.totalExpectedBenefitMXN || undefined,
+        creditedCashbackMXN: prevPromo?.creditedCashbackMXN ?? 0,
+        reconciliationStatus:
+          preview.totalExpectedBenefitMXN > 0
+            ? prevPromo?.reconciliationStatus ?? 'pending'
+            : undefined,
+        deductedFromCardBalance: prevPromo?.deductedFromCardBalance,
+        creditedDate: prevPromo?.creditedDate,
+        reconciliationNotes: prevPromo?.reconciliationNotes,
+        pointsEarned: item.pointsEarned || undefined,
+        promoLabel: promoSummary,
+      },
+      createdAt: oldTx?.createdAt || new Date().toISOString(),
+    };
+
+    return { tx: nextTx, plan: nextPlan };
+  };
+
   const buildHistoricalRecordsForCard = (
     card: Account,
     ownerId: string,
@@ -2109,160 +2309,13 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
     if (card.type !== 'credit' || !drafts || drafts.length === 0) {
       return { extraTransactions: [], extraPlans: [] };
     }
-    const todayISO = getMexicoCityTodayISO();
     const extraTransactions: Transaction[] = [];
     const extraPlans: InstallmentPlan[] = [];
 
     for (const item of drafts) {
-      if ((Number(item.amountMXN) || 0) <= 0) continue;
-
-      // Legacy simple MSI draft without purchaseDate/paymentModality
-      if (!item.purchaseDate && !item.paymentModality) {
-        if (item.totalMonths >= 1 && item.remainingMonths >= 1) {
-          extraPlans.push(
-            createPreExistingMsiPlan({
-              id: generateId('plan'),
-              ownerId,
-              accountId: card.id,
-              description: item.description,
-              amountMXN: item.amountMXN,
-              amountMode: item.amountMode ?? 'remaining',
-              totalMonths: item.totalMonths,
-              remainingMonths: item.remainingMonths,
-              firstNextDueDate: buildNextDueISOForCard(card.paymentDueDay),
-              purchaseDate: todayISO,
-            })
-          );
-        }
-        continue;
-      }
-
-      const preview = calculateHistoricalMovementPreview(
-        item,
-        { cutoffDay: card.cutoffDay, paymentDueDay: card.paymentDueDay },
-        todayISO
-      );
-      if (!preview.valid) continue;
-
-      const txId = generateId('tx');
-      const planId = preview.createsPlan ? generateId('plan') : undefined;
-      const modality = item.paymentModality ?? 'msi';
-      const payUntilEnabled = Boolean(item.payUntilEnabled && item.payUntilDate);
-      const promoParts: string[] = [];
-      if (preview.payUntilLabel) promoParts.push(preview.payUntilLabel);
-      if (modality === 'msi') promoParts.push(`${preview.totalMonths} MSI`);
-      else if (modality === 'deferred_interest')
-        promoParts.push(`${preview.totalMonths}m (${item.annualInterestRate ?? 0}% anual)`);
-      else if (modality === 'deferred_fee')
-        promoParts.push(
-          `${preview.totalMonths}m c/comisión${preview.feeBreakdown.includeIVA ? ` + IVA ${preview.feeBreakdown.ivaPct}%` : ''}`
-        );
-      if (preview.expectedBankBonusMXN > 0) promoParts.push(`Bonif. ${item.bankBonusPct}%`);
-      if (preview.expectedCashbackMXN > 0) promoParts.push(`Cashback ${item.cashbackPct}%`);
-      if (preview.instantDiscountMXN > 0) promoParts.push(`Desc. ${formatMXN(preview.instantDiscountMXN)}`);
-      if ((item.pointsEarned ?? 0) > 0) promoParts.push(`${item.pointsEarned} pts`);
-      const promoSummary = item.promoLabel?.trim() || promoParts.join(' + ') || 'Movimiento previo';
-
-      if (preview.createsPlan && preview.planKind && planId) {
-        extraPlans.push({
-          id: planId,
-          ownerId,
-          transactionId: txId,
-          accountId: card.id,
-          description: item.description.trim() || 'Movimiento / promoción previa',
-          merchant: item.merchant?.trim() || card.name,
-          kind: preview.planKind,
-          isPreExistingInitial: preview.paidCount > 0,
-          originalAmountMXN: preview.financedPrincipalMXN,
-          totalFinancialCostMXN: preview.totalFinancialCostMXN,
-          totalPayableMXN: preview.totalPayableMXN,
-          monthlyPaymentMXN: preview.monthlyPaymentMXN,
-          totalMonths: preview.totalMonths,
-          annualInterestRate:
-            preview.planKind === 'deferred_interest'
-              ? Math.max(0, Number(item.annualInterestRate) || 0)
-              : 0,
-          openingFeeMXN: preview.feeBreakdown.totalFeeMXN,
-          feeBaseMXN: preview.feeBreakdown.baseFeeMXN,
-          feeIvaPct: preview.feeBreakdown.ivaPct,
-          feeIVAMXN: preview.feeBreakdown.ivaMXN,
-          purchaseDate: item.purchaseDate || todayISO,
-          firstChargeDate: preview.firstChargeDate,
-          lastChargeDate: preview.lastChargeDate,
-          payUntilDate: payUntilEnabled ? item.payUntilDate : undefined,
-          payUntilLabel: preview.payUntilLabel || undefined,
-          promoSummary,
-          expectedBenefitMXN: preview.totalExpectedBenefitMXN,
-          entries: preview.entries,
-        });
-      }
-
-      const balanceImpact =
-        item.includeInCardBalance === false ? 0 : preview.remainingBalanceMXN;
-
-      extraTransactions.push({
-        id: txId,
-        ownerId,
-        type: 'expense',
-        description: item.description.trim() || 'Movimiento previo en tarjeta',
-        amountOriginal: preview.originalAmountMXN,
-        currency: 'MXN',
-        exchangeRate: 1,
-        amountMXN: preview.originalAmountMXN,
-        date: item.purchaseDate || todayISO,
-        categoryId: defaultCategoryId,
-        accountId: card.id,
-        paymentMethod: 'Tarjeta de crédito',
-        merchant: item.merchant?.trim() || card.name,
-        notes:
-          preview.paidCount > 0
-            ? `Capturado desde configuración de tarjeta (${preview.paidCount}/${preview.totalMonths} cuotas ya transcurridas; saldo remanente ${formatMXN(preview.remainingBalanceMXN)}).`
-            : 'Capturado desde configuración de tarjeta.',
-        tags: ['tarjeta', 'historico'],
-        status: 'confirmed',
-        installmentPlanId: planId,
-        isHistoricalImport: true,
-        historicalBalanceImpactMXN: balanceImpact,
-        promotion: {
-          kind: modality,
-          paymentModality: modality,
-          months: preview.createsPlan ? preview.totalMonths : 1,
-          annualInterestRate:
-            modality === 'deferred_interest' ? Math.max(0, Number(item.annualInterestRate) || 0) : 0,
-          openingFeePct: item.feeType === 'pct' ? Math.max(0, Number(item.feeValue) || 0) : undefined,
-          feeBaseMXN: preview.feeBreakdown.baseFeeMXN,
-          openingFeeMXN: preview.feeBreakdown.totalFeeMXN,
-          feeType: item.feeType ?? 'pct',
-          feeIncludeIVA: preview.feeBreakdown.includeIVA,
-          feeIvaPct: preview.feeBreakdown.ivaPct,
-          feeIVAMXN: preview.feeBreakdown.ivaMXN,
-          totalInterestMXN: preview.totalInterestMXN,
-          totalFinancialCostMXN: preview.totalFinancialCostMXN,
-          monthlyPaymentMXN: preview.monthlyPaymentMXN,
-          firstChargeDate: preview.firstChargeDate,
-          payUntilEnabled,
-          payUntilDate: payUntilEnabled ? item.payUntilDate : undefined,
-          payUntilLabel: preview.payUntilLabel || undefined,
-          bankBonusPct: item.bankBonusPct || undefined,
-          bankBonusCapMXN: item.bankBonusCapMXN || undefined,
-          bankBonusMXN: preview.expectedBankBonusMXN || undefined,
-          cashbackPct: item.cashbackPct || undefined,
-          cashbackCapMXN: item.cashbackCapMXN || undefined,
-          cashbackMXN: preview.expectedCashbackMXN || undefined,
-          discountType: preview.instantDiscountMXN > 0 ? item.discountType ?? 'mxn' : undefined,
-          discountPct:
-            preview.instantDiscountMXN > 0 && item.discountType === 'pct'
-              ? item.discountValue
-              : undefined,
-          discountMXN: preview.instantDiscountMXN || undefined,
-          expectedCashbackMXN: preview.totalExpectedBenefitMXN || undefined,
-          creditedCashbackMXN: 0,
-          reconciliationStatus: preview.totalExpectedBenefitMXN > 0 ? 'pending' : undefined,
-          pointsEarned: item.pointsEarned || undefined,
-          promoLabel: promoSummary,
-        },
-        createdAt: new Date().toISOString(),
-      });
+      const built = buildCardMovementRecord(card, ownerId, item, defaultCategoryId);
+      if (built.plan) extraPlans.push(built.plan);
+      if (built.tx) extraTransactions.push(built.tx);
     }
 
     return { extraTransactions, extraPlans };
@@ -2309,34 +2362,143 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
   );
 
   const updateAccount = useCallback(
-    (account: Account, initialMsiItems?: InitialMsiDraft[]) => {
+    (
+      account: Account,
+      initialMsiItems?: InitialMsiDraft[],
+      syncMeta?: { managedPlanIds: string[]; managedTransactionIds: string[] }
+    ) => {
       const defaultCatId =
         rawDb.categories.find((c) => c.type === 'expense' || c.type === 'both')?.id ?? 'cat_other';
-      const { extraTransactions, extraPlans } = buildHistoricalRecordsForCard(
-        account,
-        account.ownerId || defaultOwnerId,
-        initialMsiItems,
-        defaultCatId
-      );
+      const resolvedOwner = account.ownerId || defaultOwnerId;
 
-      commit((prev) => ({
-        ...prev,
-        accounts: prev.accounts.map((a) => (a.id === account.id ? account : a)),
-        transactions:
-          extraTransactions.length > 0
-            ? [...extraTransactions, ...prev.transactions]
-            : prev.transactions,
-        installmentPlans:
-          extraPlans.length > 0 ? [...extraPlans, ...prev.installmentPlans] : prev.installmentPlans,
-      }));
-      const totalAdded = Math.max(extraPlans.length, extraTransactions.length);
-      notify(
-        totalAdded > 0
-          ? `Cuenta "${account.name}" actualizada y ${totalAdded} movimiento(s)/promoción(es) agregado(s).`
-          : `Cuenta "${account.name}" actualizada.`
-      );
+      commit((prev) => {
+        const nextAccounts = prev.accounts.map((a) => (a.id === account.id ? account : a));
+
+        // Full reconciliation mode when editing credit card movements/plans from AccountModal
+        if (account.type === 'credit' && syncMeta) {
+          const managedPlanSet = new Set(syncMeta.managedPlanIds);
+          const managedTxSet = new Set(syncMeta.managedTransactionIds);
+          const oldTxMap = new Map(prev.transactions.map((t) => [t.id, t]));
+          const oldPlanMap = new Map(prev.installmentPlans.map((p) => [p.id, p]));
+
+          const rebuiltTxMap = new Map<string, Transaction>();
+          const rebuiltPlanMap = new Map<string, InstallmentPlan>();
+          const newTxs: Transaction[] = [];
+          const newPlans: InstallmentPlan[] = [];
+
+          for (const draft of initialMsiItems ?? []) {
+            const oldPlan = draft.existingPlanId ? oldPlanMap.get(draft.existingPlanId) : undefined;
+            const oldTx =
+              (draft.existingTransactionId ? oldTxMap.get(draft.existingTransactionId) : undefined) ??
+              (oldPlan ? oldTxMap.get(oldPlan.transactionId) : undefined);
+
+            const built = buildCardMovementRecord(
+              account,
+              resolvedOwner,
+              draft,
+              defaultCatId,
+              { tx: oldTx, plan: oldPlan }
+            );
+
+            if (built.tx) {
+              if (oldTx) {
+                rebuiltTxMap.set(oldTx.id, built.tx);
+              } else {
+                newTxs.push(built.tx);
+              }
+            }
+            if (built.plan) {
+              if (oldPlan) {
+                rebuiltPlanMap.set(oldPlan.id, built.plan);
+              } else {
+                newPlans.push(built.plan);
+              }
+            }
+          }
+
+          // Keep unmanaged transactions, update managed kept ones, drop managed deleted ones
+          const keptTxs: Transaction[] = [];
+          for (const t of prev.transactions) {
+            if (managedTxSet.has(t.id)) {
+              const updatedTx = rebuiltTxMap.get(t.id);
+              if (updatedTx) keptTxs.push(updatedTx);
+            } else {
+              keptTxs.push(t);
+            }
+          }
+
+          const keptPlans: InstallmentPlan[] = [];
+          for (const p of prev.installmentPlans) {
+            if (managedPlanSet.has(p.id)) {
+              const updatedPlan = rebuiltPlanMap.get(p.id);
+              if (updatedPlan) keptPlans.push(updatedPlan);
+            } else {
+              keptPlans.push(p);
+            }
+          }
+
+          return {
+            ...prev,
+            accounts: nextAccounts,
+            transactions: [...newTxs, ...keptTxs],
+            installmentPlans: [...newPlans, ...keptPlans],
+          };
+        }
+
+        // Legacy append-only path (e.g. non-credit accounts or callers without syncMeta)
+        const { extraTransactions, extraPlans } = buildHistoricalRecordsForCard(
+          account,
+          resolvedOwner,
+          initialMsiItems,
+          defaultCatId
+        );
+
+        return {
+          ...prev,
+          accounts: nextAccounts,
+          transactions:
+            extraTransactions.length > 0
+              ? [...extraTransactions, ...prev.transactions]
+              : prev.transactions,
+          installmentPlans:
+            extraPlans.length > 0
+              ? [...extraPlans, ...prev.installmentPlans]
+              : prev.installmentPlans,
+        };
+      });
+
+      notify(`Cuenta "${account.name}" actualizada y saldos recalculados.`);
     },
     [commit, defaultOwnerId, notify, rawDb.categories]
+  );
+
+  const setCardAnnualFeeStatus = useCallback(
+    (cardId: string, billingYear: number, status: AnnualFeeCycleStatus) => {
+      commit((prev) => ({
+        ...prev,
+        accounts: prev.accounts.map((acc) => {
+          if (acc.id !== cardId || acc.type !== 'credit' || !acc.annualFee) return acc;
+          return {
+            ...acc,
+            annualFee: {
+              ...acc.annualFee,
+              settledYears: {
+                ...(acc.annualFee.settledYears ?? {}),
+                [String(billingYear)]: status,
+              },
+            },
+          };
+        }),
+      }));
+      notify(
+        status === 'paid'
+          ? `Anualidad ${billingYear} marcada como pagada; saldo y PNGI actualizados.`
+          : status === 'exempt'
+            ? `Anualidad ${billingYear} marcada como exenta; saldo y PNGI actualizados.`
+            : `Anualidad ${billingYear} marcada como pendiente e integrada al saldo y PNGI.`
+      );
+    },
+    [commit, notify]
   );
 
   const deleteAccount = useCallback(
@@ -2382,7 +2544,7 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
         (promoModality === 'msi' ||
           promoModality === 'deferred_interest' ||
           promoModality === 'deferred_fee') &&
-        (promo?.months ?? 0) > 1;
+        (promo?.months ?? 0) >= 1;
       const isOneTimeDeferred = promoModality === 'one_time' && isPayUntilActive;
 
       if (txInput.type === 'expense' && promo && (isMultiInstallment || isOneTimeDeferred)) {
@@ -2495,7 +2657,7 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
           (updModality === 'msi' ||
             updModality === 'deferred_interest' ||
             updModality === 'deferred_fee') &&
-          (promo?.months ?? 0) > 1;
+          (promo?.months ?? 0) >= 1;
         const isOneTimeDeferred = updModality === 'one_time' && isPayUntilActive;
 
         if (updated.type === 'expense' && promo && (isMultiInstallment || isOneTimeDeferred)) {
@@ -2759,16 +2921,73 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
     [commit]
   );
 
+  const updateInstallmentPlan = useCallback(
+    (planId: string, draft: InitialMsiDraft) => {
+      const defaultCatId =
+        rawDb.categories.find((c) => c.type === 'expense' || c.type === 'both')?.id ?? 'cat_other';
+
+      commit((prev) => {
+        const oldPlan = prev.installmentPlans.find((p) => p.id === planId);
+        if (!oldPlan) return prev;
+        const card = prev.accounts.find((a) => a.id === oldPlan.accountId);
+        if (!card || card.type !== 'credit') return prev;
+        const oldTx = prev.transactions.find(
+          (t) => t.id === oldPlan.transactionId || t.installmentPlanId === oldPlan.id
+        );
+
+        const built = buildCardMovementRecord(
+          card,
+          oldPlan.ownerId || card.ownerId || defaultOwnerId,
+          {
+            ...draft,
+            existingPlanId: oldPlan.id,
+            existingTransactionId: oldTx?.id,
+          },
+          defaultCatId,
+          { tx: oldTx, plan: oldPlan }
+        );
+
+        const nextPlans = built.plan
+          ? prev.installmentPlans.map((p) => (p.id === planId ? built.plan! : p))
+          : prev.installmentPlans.filter((p) => p.id !== planId);
+
+        let nextTransactions = prev.transactions;
+        if (built.tx) {
+          if (oldTx) {
+            nextTransactions = prev.transactions.map((t) => (t.id === oldTx.id ? built.tx! : t));
+          } else {
+            nextTransactions = [built.tx, ...prev.transactions];
+          }
+        }
+
+        return {
+          ...prev,
+          installmentPlans: nextPlans,
+          transactions: nextTransactions,
+        };
+      });
+      notify('Plan / promoción actualizado y saldos recalculados.');
+    },
+    [commit, defaultOwnerId, notify, rawDb.categories]
+  );
+
   const deleteInstallmentPlan = useCallback(
-    (planId: string) => {
-      commit((prev) => ({
-        ...prev,
-        installmentPlans: prev.installmentPlans.filter((p) => p.id !== planId),
-        transactions: prev.transactions.map((t) =>
-          t.installmentPlanId === planId ? { ...t, installmentPlanId: undefined } : t
-        ),
-      }));
-      notify('Plan de mensualidades eliminado.', 'info');
+    (planId: string, deleteLinkedTransaction = true) => {
+      commit((prev) => {
+        const plan = prev.installmentPlans.find((p) => p.id === planId);
+        return {
+          ...prev,
+          installmentPlans: prev.installmentPlans.filter((p) => p.id !== planId),
+          transactions: deleteLinkedTransaction
+            ? prev.transactions.filter(
+                (t) => t.installmentPlanId !== planId && (!plan || t.id !== plan.transactionId)
+              )
+            : prev.transactions.map((t) =>
+                t.installmentPlanId === planId ? { ...t, installmentPlanId: undefined } : t
+              ),
+        };
+      });
+      notify('Plan de mensualidades eliminado y saldo de tarjeta recalculado.', 'info');
     },
     [commit, notify]
   );
@@ -3863,6 +4082,7 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
     addAccount,
     updateAccount,
     deleteAccount,
+    setCardAnnualFeeStatus,
     addTransaction,
     updateTransaction,
     deleteTransaction,
@@ -3870,6 +4090,7 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
     recordCardPayment,
     recordAuditedAdjustment,
     toggleInstallmentEntryStatus,
+    updateInstallmentPlan,
     deleteInstallmentPlan,
     addCategory,
     updateCategory,

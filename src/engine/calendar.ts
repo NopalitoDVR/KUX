@@ -99,9 +99,11 @@ export function computeAnnualCalendarSummaries(
     let annualFeeEventsCount = 0;
     for (const card of activeCards) {
       if (card.type !== 'credit') continue;
-      const af = getCreditCardAnnualFeeForMonth(card, mIdx + 1);
-      if (af) {
-        anualidadesMXN = round2(anualidadesMXN + af.totalMXN);
+      const af = getCreditCardAnnualFeeForMonth(card, mIdx + 1, year);
+      if (af && af.status !== 'exempt') {
+        if (af.status !== 'paid') {
+          anualidadesMXN = round2(anualidadesMXN + af.totalMXN);
+        }
         annualFeeEventsCount++;
       }
     }
@@ -213,8 +215,8 @@ export function computeMonthlyCalendarDetail(
       cashflowImpactMXN: 0,
     });
 
-    const af = getCreditCardAnnualFeeForMonth(acc, month1to12);
-    if (af) {
+    const af = getCreditCardAnnualFeeForMonth(acc, month1to12, year);
+    if (af && af.status !== 'exempt') {
       const afDay = Math.min(af.day, totalDays);
       pushEvent(afDay, {
         id: `af_${acc.id}_${ymPrefix}`,
@@ -228,7 +230,7 @@ export function computeMonthlyCalendarDetail(
         kind: 'annual_fee',
         amountMXN: af.totalMXN,
         cashflowImpactMXN: 0, // charged to card
-        statusLabel: 'Anualidad',
+        statusLabel: af.status === 'paid' ? 'Pagada' : 'Anualidad pendiente',
       });
     }
   }

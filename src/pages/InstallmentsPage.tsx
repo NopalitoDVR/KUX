@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
   ChevronDown,
   ChevronRight,
@@ -16,16 +16,22 @@ import {
   X,
   CheckSquare,
   Square,
+  CalendarClock,
+  Gift,
 } from 'lucide-react';
 import {
   BankPromotion,
   BankPromotionCategory,
   CreditAccount,
+  InitialMsiDraft,
+  InstallmentPlan,
+  PaymentModality,
   PromotionReconciliationStatus,
   PromotionVerificationStatus,
 } from '../types/finance';
 import { useFinance } from '../context/FinanceContext';
 import {
+  calculateHistoricalMovementPreview,
   computeMonthlyStackedInstallments,
   getInstallmentPlanStats,
 } from '../engine/installments';
@@ -39,7 +45,7 @@ import {
   VERIFICATION_STATUS_LABELS,
 } from '../engine/promotions';
 import { getMexicoCityTodayISO, addDaysISO } from '../engine/businessDays';
-import { formatDateES, formatMXN, formatPct, round2 } from '../utils/format';
+import { addMonthsISO, formatDateES, formatMXN, formatPct, round2 } from '../utils/format';
 
 interface InstallmentsPageProps {
   onNewExpense: () => void;
@@ -73,6 +79,7 @@ export const InstallmentsPage: React.FC<InstallmentsPageProps> = ({ onNewExpense
   const {
     db,
     toggleInstallmentEntryStatus,
+    updateInstallmentPlan,
     deleteInstallmentPlan,
     addBankPromotion,
     updateBankPromotion,
@@ -126,6 +133,13 @@ export const InstallmentsPage: React.FC<InstallmentsPageProps> = ({ onNewExpense
   const [recDate, setRecDate] = useState(getMexicoCityTodayISO());
   const [recNotes, setRecNotes] = useState('');
   const [recAlsoCreditCard, setRecAlsoCreditCard] = useState(false);
+
+  // Edit Existing Installment Plan / Promotion Modal state
+  const [editingPlan, setEditingPlan] = useState<InstallmentPlan | null>(null);
+  const [editDraft, setEditDraft] = useState<InitialMsiDraft | null>(null);
+  const [editTermInput, setEditTermInput] = useState('12');
+  const [editPaidInput, setEditPaidInput] = useState('0');
+  const editTermInputRef = useRef<HTMLInputElement | null>(null);
 
   const todayISO = getMexicoCityTodayISO();
   const accountMap = useMemo(() => new Map(db.accounts.map((a) => [a.id, a])), [db.accounts]);
@@ -350,6 +364,112 @@ export const InstallmentsPage: React.FC<InstallmentsPageProps> = ({ onNewExpense
       recordCardCreditTx: recAlsoCreditCard && recStatus !== 'rejected',
     });
     setReconcilingRow(null);
+  };
+
+  const openEditPlanModal = (plan: InstallmentPlan) => {
+    const linkedTx = db.transactions.find(
+      (t) => t.id === plan.transactionId || t.installmentPlanId === plan.id
+    );
+    const stats = getInstallmentPlanStats(plan);
+    const promo = linkedTx?.promotion;
+    const inferredModality: PaymentModality =
+      plan.kind === 'one_time_deferred' ? 'one_time' : plan.kind;
+    const discountMXN = promo?.discountMXN ?? 0;
+    const grossOriginalMXN = linkedTx
+      ? round2(Math.max(linkedTx.amountMXN, plan.originalAmountMXN + discountMXN))
+      : round2(plan.originalAmountMXN + discountMXN);
+
+    let inferredFeeType: 'pct' | 'fixed' = 'pct';
+    let inferredFeeValue = 0;
+    if (promo?.feeType === 'fixed') {
+      inferredFeeType = 'fixed';
+      inferredFeeValue = promo.feeBaseMXN ?? plan.feeBaseMXN ?? plan.openingFeeMXN ?? 0;
+    } else if ((promo?.openingFeePct ?? 0) > 0) {
+      inferredFeeType = 'pct';
+      inferredFeeValue = promo?.openingFeePct ?? 0;
+    } else if ((plan.feeBaseMXN ?? plan.openingFeeMXN) > 0) {
+      inferredFeeType = 'fixed';
+      inferredFeeValue = plan.feeBaseMXN ?? plan.openingFeeMXN;
+    }
+
+    const totalM = Math.max(1, plan.totalMonths);
+    setEditingPlan(plan);
+    setEditTermInput(String(totalM));
+    setEditPaidInput(String(stats.paidCount));
+    setEditDraft({
+      id: `edit_${plan.id}`,
+      existingPlanId: plan.id,
+      existingTransactionId: linkedTx?.id,
+      categoryId: linkedTx?.categoryId,
+      description: plan.description || linkedTx?.description || '',
+      merchant: plan.merchant || linkedTx?.merchant || '',
+      purchaseDate: plan.purchaseDate || linkedTx?.date || todayISO,
+      amountMXN: grossOriginalMXN,
+      amountMode: 'total',
+      paymentModality: inferredModality,
+      totalMonths: totalM,
+      remainingMonths: stats.pendingCount,
+      paidCountOverride: stats.paidCount,
+      useManualProgress: true,
+      annualInterestRate: plan.annualInterestRate || promo?.annualInterestRate || 24,
+      feeType: inferredFeeType,
+      feeValue: inferredFeeValue,
+      feeIncludeIVA:
+        promo?.feeIncludeIVA ?? ((plan.feeIVAMXN ?? 0) > 0 || (plan.feeIvaPct ?? 0) > 0),
+      feeIvaPct: promo?.feeIvaPct ?? plan.feeIvaPct ?? 16,
+      payUntilEnabled: Boolean(
+        plan.payUntilDate || (promo?.payUntilEnabled && promo?.payUntilDate)
+      ),
+      payUntilDate:
+        plan.payUntilDate ||
+        promo?.payUntilDate ||
+        addMonthsISO(plan.purchaseDate || todayISO, 3),
+      bankBonusPct: promo?.bankBonusPct,
+      cashbackPct: promo?.cashbackPct,
+      discountType: promo?.discountType ?? 'mxn',
+      discountValue:
+        promo?.discountType === 'pct' ? (promo?.discountPct ?? 0) : (promo?.discountMXN ?? 0),
+      pointsEarned: promo?.pointsEarned,
+      promoLabel: promo?.promoLabel ?? plan.promoSummary,
+      includeInCardBalance: linkedTx ? true : !plan.isPreExistingInitial,
+    });
+  };
+
+  const editPlanPreview = useMemo(() => {
+    if (!editingPlan || !editDraft) return null;
+    const card = accountMap.get(editingPlan.accountId);
+    const cutoff = card?.type === 'credit' ? card.cutoffDay : 15;
+    const due = card?.type === 'credit' ? card.paymentDueDay : 5;
+    return calculateHistoricalMovementPreview(
+      editDraft,
+      { cutoffDay: cutoff, paymentDueDay: due },
+      todayISO
+    );
+  }, [editingPlan, editDraft, accountMap, todayISO]);
+
+  const handleSaveEditedPlan = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingPlan || !editDraft) return;
+    if (!editDraft.description.trim() || (Number(editDraft.amountMXN) || 0) <= 0) return;
+
+    const clampedMonths = Math.max(
+      1,
+      Math.min(72, Math.round(Number(editTermInput) || editDraft.totalMonths || 6))
+    );
+    const clampedPaid = editDraft.useManualProgress
+      ? Math.max(
+          0,
+          Math.min(clampedMonths, Math.round(Number(editPaidInput) || editDraft.paidCountOverride || 0))
+        )
+      : undefined;
+
+    updateInstallmentPlan(editingPlan.id, {
+      ...editDraft,
+      totalMonths: clampedMonths,
+      paidCountOverride: clampedPaid,
+    });
+    setEditingPlan(null);
+    setEditDraft(null);
   };
 
   return (
@@ -695,8 +815,8 @@ export const InstallmentsPage: React.FC<InstallmentsPageProps> = ({ onNewExpense
                         </div>
                       </button>
 
-                      <div className="flex items-center gap-4 shrink-0">
-                        <div className="text-right">
+                      <div className="flex items-center gap-2 shrink-0">
+                        <div className="text-right mr-2">
                           <div className="text-[11px] text-zinc-500">
                             {plan.kind === 'one_time_deferred' ? 'Pago diferido' : 'Mensualidad'}
                           </div>
@@ -704,6 +824,14 @@ export const InstallmentsPage: React.FC<InstallmentsPageProps> = ({ onNewExpense
                             {formatMXN(plan.monthlyPaymentMXN)}
                           </div>
                         </div>
+                        <button
+                          type="button"
+                          onClick={() => openEditPlanModal(plan)}
+                          aria-label="Editar plan"
+                          className="rounded-md p-1.5 text-zinc-500 hover:bg-zinc-100 dark:hover:bg-zinc-800 hover:text-zinc-900 dark:hover:text-zinc-100"
+                        >
+                          <Edit3 className="h-4 w-4" />
+                        </button>
                         <button
                           type="button"
                           onClick={() => deleteInstallmentPlan(plan.id)}
@@ -1698,6 +1826,558 @@ export const InstallmentsPage: React.FC<InstallmentsPageProps> = ({ onNewExpense
                   className="rounded-lg kux-btn-primary px-4 py-2 text-xs font-medium whitespace-nowrap"
                 >
                   Guardar conciliación
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* ================================================================= */}
+      {/* MODAL: EDIT EXISTING INSTALLMENT PLAN / PROMOTION                 */}
+      {/* ================================================================= */}
+      {editingPlan && editDraft && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm p-2 sm:p-4"
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="w-full max-w-2xl max-h-[90dvh] flex flex-col overflow-hidden rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#121215] shadow-xl">
+            <div className="shrink-0 flex items-start justify-between gap-4 border-b border-zinc-200 dark:border-zinc-800 px-4 py-3.5 sm:px-6 sm:py-4">
+              <div className="min-w-0">
+                <h3 className="text-base font-semibold text-zinc-900 dark:text-zinc-100 truncate">
+                  Editar plan / promoción
+                </h3>
+                <p className="mt-0.5 text-xs text-zinc-500 truncate">
+                  {accountMap.get(editingPlan.accountId)?.name ?? 'Tarjeta'} · Al guardar se
+                  recalculan el saldo de tarjeta, las mensualidades y las proyecciones.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setEditingPlan(null);
+                  setEditDraft(null);
+                }}
+                aria-label="Cerrar"
+                className="shrink-0 rounded-lg p-1.5 text-zinc-500 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <form
+              onSubmit={handleSaveEditedPlan}
+              className="flex flex-1 flex-col min-h-0 overflow-hidden"
+            >
+              <div className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-4">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs font-medium text-zinc-700 dark:text-zinc-300 mb-1">
+                      Concepto
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      value={editDraft.description}
+                      onChange={(e) =>
+                        setEditDraft({ ...editDraft, description: e.target.value })
+                      }
+                      className="w-full rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#09090B] px-3 py-2 text-sm text-zinc-900 dark:text-zinc-100 focus:border-emerald-500 focus:outline-none"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-zinc-700 dark:text-zinc-300 mb-1">
+                      Comercio
+                    </label>
+                    <input
+                      type="text"
+                      value={editDraft.merchant ?? ''}
+                      onChange={(e) => setEditDraft({ ...editDraft, merchant: e.target.value })}
+                      className="w-full rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#09090B] px-3 py-2 text-sm text-zinc-900 dark:text-zinc-100 focus:border-emerald-500 focus:outline-none"
+                    />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div>
+                    <label className="block text-xs font-medium text-zinc-700 dark:text-zinc-300 mb-1">
+                      Fecha original compra
+                    </label>
+                    <input
+                      type="date"
+                      value={editDraft.purchaseDate || todayISO}
+                      onChange={(e) =>
+                        setEditDraft({ ...editDraft, purchaseDate: e.target.value })
+                      }
+                      className="w-full rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#09090B] px-3 py-2 font-mono text-sm tabular-nums text-zinc-900 dark:text-zinc-100"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-zinc-700 dark:text-zinc-300 mb-1">
+                      Monto original ($ MXN)
+                    </label>
+                    <input
+                      type="number"
+                      step="0.01"
+                      min="0"
+                      required
+                      value={editDraft.amountMXN || ''}
+                      onChange={(e) =>
+                        setEditDraft({
+                          ...editDraft,
+                          amountMXN: Math.max(0, Number(e.target.value) || 0),
+                        })
+                      }
+                      className="w-full rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#09090B] px-3 py-2 font-mono text-sm tabular-nums text-zinc-900 dark:text-zinc-100"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-zinc-700 dark:text-zinc-300 mb-1">
+                      Modalidad
+                    </label>
+                    <select
+                      value={editDraft.paymentModality ?? 'msi'}
+                      onChange={(e) =>
+                        setEditDraft({
+                          ...editDraft,
+                          paymentModality: e.target.value as PaymentModality,
+                        })
+                      }
+                      className="w-full rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#09090B] px-3 py-2 text-sm text-zinc-900 dark:text-zinc-100"
+                    >
+                      <option value="msi">MSI (0%)</option>
+                      <option value="deferred_interest">Con intereses</option>
+                      <option value="deferred_fee">Con comisión + IVA</option>
+                      <option value="one_time">1 exhibición</option>
+                    </select>
+                  </div>
+                </div>
+
+                {(editDraft.paymentModality ?? 'msi') !== 'one_time' && (
+                  <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-[#09090B] p-3.5 space-y-3">
+                    <div className="grid grid-cols-1 sm:grid-cols-[1fr_130px_130px] gap-3 items-end">
+                      <div>
+                        <label className="block text-xs font-medium text-zinc-700 dark:text-zinc-300 mb-1.5">
+                          Plazos rápidos
+                        </label>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {[3, 6, 9, 12, 18, 24].map((m) => (
+                            <button
+                              key={m}
+                              type="button"
+                              onClick={() => {
+                                setEditTermInput(String(m));
+                                setEditDraft((prev) =>
+                                  prev
+                                    ? {
+                                        ...prev,
+                                        totalMonths: m,
+                                        paidCountOverride:
+                                          prev.paidCountOverride !== undefined
+                                            ? Math.min(prev.paidCountOverride, m)
+                                            : undefined,
+                                      }
+                                    : prev
+                                );
+                              }}
+                              className={`rounded-md border px-2 py-1 font-mono text-xs tabular-nums ${
+                                editTermInput.trim() !== '' && editDraft.totalMonths === m
+                                  ? 'border-emerald-500 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                                  : 'border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#121215] text-zinc-600 dark:text-zinc-400'
+                              }`}
+                            >
+                              {m}m
+                            </button>
+                          ))}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setEditTermInput('');
+                              requestAnimationFrame(() => editTermInputRef.current?.focus());
+                            }}
+                            className={`rounded-md border px-2 py-1 text-xs font-medium ${
+                              editTermInput.trim() === '' ||
+                              ![3, 6, 9, 12, 18, 24].includes(editDraft.totalMonths)
+                                ? 'border-emerald-500 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                                : 'border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#121215] text-zinc-600 dark:text-zinc-400'
+                            }`}
+                          >
+                            Otro
+                          </button>
+                        </div>
+                      </div>
+                      <div>
+                        <label className="block text-xs font-medium text-zinc-700 dark:text-zinc-300 mb-1.5">
+                          Plazo (meses)
+                        </label>
+                        <input
+                          ref={editTermInputRef}
+                          type="text"
+                          inputMode="numeric"
+                          pattern="[0-9]*"
+                          value={editTermInput}
+                          onChange={(e) => {
+                            const cleaned = e.target.value.replace(/\D/g, '').slice(0, 2);
+                            setEditTermInput(cleaned);
+                            if (cleaned !== '') {
+                              const parsed = Number(cleaned);
+                              if (Number.isFinite(parsed) && parsed >= 1 && parsed <= 72) {
+                                setEditDraft((prev) =>
+                                  prev ? { ...prev, totalMonths: parsed } : prev
+                                );
+                              }
+                            }
+                          }}
+                          onBlur={() => {
+                            const parsed = Number(editTermInput);
+                            const clamped =
+                              editTermInput.trim() !== '' && Number.isFinite(parsed)
+                                ? Math.max(1, Math.min(72, Math.round(parsed)))
+                                : Math.max(1, Math.min(72, Math.round(editDraft.totalMonths || 6)));
+                            setEditTermInput(String(clamped));
+                            setEditDraft((prev) =>
+                              prev
+                                ? {
+                                    ...prev,
+                                    totalMonths: clamped,
+                                    paidCountOverride:
+                                      prev.paidCountOverride !== undefined
+                                        ? Math.min(prev.paidCountOverride, clamped)
+                                        : undefined,
+                                  }
+                                : prev
+                            );
+                          }}
+                          placeholder="Ej. 13"
+                          className="w-full rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#121215] px-2.5 py-1.5 font-mono text-xs tabular-nums text-zinc-900 dark:text-zinc-100 focus:border-emerald-500 focus:outline-none"
+                        />
+                      </div>
+                      <div>
+                        <div className="flex items-center justify-between mb-1.5">
+                          <label className="block text-xs font-medium text-zinc-700 dark:text-zinc-300">
+                            Pagadas
+                          </label>
+                          {editDraft.useManualProgress && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setEditDraft((prev) =>
+                                  prev
+                                    ? {
+                                        ...prev,
+                                        useManualProgress: false,
+                                        paidCountOverride: undefined,
+                                      }
+                                    : prev
+                                )
+                              }
+                              className="text-[10px] text-emerald-600 dark:text-emerald-400 hover:underline"
+                            >
+                              Auto
+                            </button>
+                          )}
+                        </div>
+                        <input
+                          type="text"
+                          inputMode="numeric"
+                          pattern="[0-9]*"
+                          value={
+                            editDraft.useManualProgress
+                              ? editPaidInput
+                              : String(editPlanPreview?.paidCount ?? 0)
+                          }
+                          onChange={(e) => {
+                            const cleaned = e.target.value.replace(/\D/g, '').slice(0, 2);
+                            setEditPaidInput(cleaned);
+                            const parsed = Math.max(
+                              0,
+                              Math.min(editDraft.totalMonths, Number(cleaned) || 0)
+                            );
+                            setEditDraft((prev) =>
+                              prev
+                                ? {
+                                    ...prev,
+                                    useManualProgress: true,
+                                    paidCountOverride: parsed,
+                                  }
+                                : prev
+                            );
+                          }}
+                          onBlur={() => {
+                            if (!editDraft.useManualProgress) return;
+                            const clamped = Math.max(
+                              0,
+                              Math.min(
+                                editDraft.totalMonths,
+                                Math.round(Number(editPaidInput) || 0)
+                              )
+                            );
+                            setEditPaidInput(String(clamped));
+                            setEditDraft((prev) =>
+                              prev ? { ...prev, paidCountOverride: clamped } : prev
+                            );
+                          }}
+                          className="w-full rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#121215] px-2.5 py-1.5 font-mono text-xs tabular-nums text-zinc-900 dark:text-zinc-100 focus:border-emerald-500 focus:outline-none"
+                        />
+                      </div>
+                    </div>
+
+                    {(editDraft.paymentModality === 'deferred_interest' ||
+                      editDraft.paymentModality === 'deferred_fee') && (
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 pt-2 border-t border-zinc-200 dark:border-zinc-800">
+                        {editDraft.paymentModality === 'deferred_interest' && (
+                          <div>
+                            <label className="block text-[11px] text-zinc-500 mb-1">
+                              Tasa anual (%)
+                            </label>
+                            <input
+                              type="number"
+                              step="0.1"
+                              min="0"
+                              value={editDraft.annualInterestRate ?? 24}
+                              onChange={(e) =>
+                                setEditDraft({
+                                  ...editDraft,
+                                  annualInterestRate: Math.max(0, Number(e.target.value) || 0),
+                                })
+                              }
+                              className="w-full rounded-md border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#121215] px-2.5 py-1.5 font-mono text-xs tabular-nums"
+                            />
+                          </div>
+                        )}
+                        <div>
+                          <label className="block text-[11px] text-zinc-500 mb-1">
+                            Comisión sin IVA
+                          </label>
+                          <div className="flex items-center gap-1">
+                            <select
+                              value={editDraft.feeType ?? 'pct'}
+                              onChange={(e) =>
+                                setEditDraft({
+                                  ...editDraft,
+                                  feeType: e.target.value as 'pct' | 'fixed',
+                                })
+                              }
+                              className="rounded-md border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#121215] px-2 py-1.5 text-xs"
+                            >
+                              <option value="pct">%</option>
+                              <option value="fixed">$</option>
+                            </select>
+                            <input
+                              type="number"
+                              step="0.1"
+                              min="0"
+                              value={editDraft.feeValue ?? 0}
+                              onChange={(e) =>
+                                setEditDraft({
+                                  ...editDraft,
+                                  feeValue: Math.max(0, Number(e.target.value) || 0),
+                                })
+                              }
+                              className="w-full rounded-md border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#121215] px-2.5 py-1.5 font-mono text-xs tabular-nums"
+                            />
+                          </div>
+                        </div>
+                        <div>
+                          <label className="block text-[11px] text-zinc-500 mb-1">
+                            IVA comisión (%)
+                          </label>
+                          <div className="flex items-center gap-1.5">
+                            <label className="flex items-center gap-1 text-xs cursor-pointer shrink-0">
+                              <input
+                                type="checkbox"
+                                checked={editDraft.feeIncludeIVA !== false}
+                                onChange={(e) =>
+                                  setEditDraft({ ...editDraft, feeIncludeIVA: e.target.checked })
+                                }
+                                className="h-3.5 w-3.5 accent-emerald-600"
+                              />
+                              IVA
+                            </label>
+                            <input
+                              type="number"
+                              step="0.5"
+                              min="0"
+                              max="50"
+                              disabled={editDraft.feeIncludeIVA === false}
+                              value={editDraft.feeIvaPct ?? 16}
+                              onChange={(e) =>
+                                setEditDraft({
+                                  ...editDraft,
+                                  feeIvaPct: Math.max(0, Number(e.target.value) || 0),
+                                })
+                              }
+                              className="w-full rounded-md border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#121215] px-2 py-1.5 font-mono text-xs tabular-nums disabled:opacity-50"
+                            />
+                          </div>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* Combinable "Pagar hasta..." */}
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-[#09090B] px-3 py-2.5">
+                  <label className="inline-flex items-center gap-2 text-xs font-medium text-zinc-800 dark:text-zinc-200 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(editDraft.payUntilEnabled)}
+                      onChange={(e) =>
+                        setEditDraft({
+                          ...editDraft,
+                          payUntilEnabled: e.target.checked,
+                          payUntilDate:
+                            editDraft.payUntilDate ||
+                            addMonthsISO(editDraft.purchaseDate || todayISO, 3),
+                        })
+                      }
+                      className="h-3.5 w-3.5 accent-emerald-600"
+                    />
+                    <CalendarClock className="h-3.5 w-3.5 text-emerald-500" />
+                    <span>Promoción “Pagar hasta…” (diferir primer cobro)</span>
+                  </label>
+                  {editDraft.payUntilEnabled && (
+                    <input
+                      type="date"
+                      value={editDraft.payUntilDate || ''}
+                      onChange={(e) =>
+                        setEditDraft({ ...editDraft, payUntilDate: e.target.value })
+                      }
+                      className="rounded-md border border-emerald-500/40 bg-white dark:bg-[#121215] px-2 py-1 font-mono text-xs tabular-nums"
+                    />
+                  )}
+                </div>
+
+                {/* Combinable Benefits */}
+                <div className="space-y-2">
+                  <div className="flex items-center gap-1.5 text-xs font-medium text-zinc-700 dark:text-zinc-300">
+                    <Gift className="h-3.5 w-3.5 text-emerald-500" />
+                    <span>Beneficios acumulables</span>
+                  </div>
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                    <div>
+                      <label className="block text-[11px] text-zinc-500 mb-1">
+                        Bonificación (%)
+                      </label>
+                      <input
+                        type="number"
+                        step="0.5"
+                        min="0"
+                        value={editDraft.bankBonusPct ?? ''}
+                        onChange={(e) =>
+                          setEditDraft({
+                            ...editDraft,
+                            bankBonusPct: Math.max(0, Number(e.target.value) || 0),
+                          })
+                        }
+                        placeholder="0"
+                        className="w-full rounded-md border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#09090B] px-2.5 py-1.5 font-mono text-xs tabular-nums"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] text-zinc-500 mb-1">Cashback (%)</label>
+                      <input
+                        type="number"
+                        step="0.5"
+                        min="0"
+                        value={editDraft.cashbackPct ?? ''}
+                        onChange={(e) =>
+                          setEditDraft({
+                            ...editDraft,
+                            cashbackPct: Math.max(0, Number(e.target.value) || 0),
+                          })
+                        }
+                        placeholder="0"
+                        className="w-full rounded-md border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#09090B] px-2.5 py-1.5 font-mono text-xs tabular-nums"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] text-zinc-500 mb-1">Descuento ($)</label>
+                      <input
+                        type="number"
+                        step="1"
+                        min="0"
+                        value={editDraft.discountValue ?? ''}
+                        onChange={(e) =>
+                          setEditDraft({
+                            ...editDraft,
+                            discountType: 'mxn',
+                            discountValue: Math.max(0, Number(e.target.value) || 0),
+                          })
+                        }
+                        placeholder="0"
+                        className="w-full rounded-md border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#09090B] px-2.5 py-1.5 font-mono text-xs tabular-nums"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] text-zinc-500 mb-1">Puntos ganados</label>
+                      <input
+                        type="number"
+                        step="1"
+                        min="0"
+                        value={editDraft.pointsEarned ?? ''}
+                        onChange={(e) =>
+                          setEditDraft({
+                            ...editDraft,
+                            pointsEarned: Math.max(0, Math.round(Number(e.target.value) || 0)),
+                          })
+                        }
+                        placeholder="0"
+                        className="w-full rounded-md border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#09090B] px-2.5 py-1.5 font-mono text-xs tabular-nums"
+                      />
+                    </div>
+                  </div>
+                </div>
+
+                {/* Live Recalculation Preview */}
+                {editPlanPreview && editPlanPreview.valid && (
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 rounded-lg border border-emerald-500/25 bg-emerald-500/5 p-3 text-xs">
+                    <div>
+                      <span className="text-[11px] text-zinc-500 block">Mensualidad</span>
+                      <span className="font-mono font-semibold tabular-nums text-zinc-900 dark:text-zinc-100">
+                        {formatMXN(editPlanPreview.monthlyPaymentMXN)}
+                      </span>
+                    </div>
+                    <div>
+                      <span className="text-[11px] text-zinc-500 block">Avance</span>
+                      <span className="font-mono font-semibold tabular-nums text-zinc-900 dark:text-zinc-100">
+                        {editPlanPreview.paidCount} pag. · {editPlanPreview.pendingCount} pend.
+                      </span>
+                    </div>
+                    <div>
+                      <span className="text-[11px] text-zinc-500 block">Saldo pendiente</span>
+                      <span className="font-mono font-bold tabular-nums text-emerald-600 dark:text-emerald-400">
+                        {formatMXN(editPlanPreview.remainingBalanceMXN)}
+                      </span>
+                    </div>
+                    <div>
+                      <span className="text-[11px] text-zinc-500 block">Vigencia</span>
+                      <span className="font-mono tabular-nums text-zinc-700 dark:text-zinc-300">
+                        {formatDateES(editPlanPreview.firstChargeDate)} →{' '}
+                        {formatDateES(editPlanPreview.lastChargeDate)}
+                      </span>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              <div className="shrink-0 flex items-center justify-end gap-2.5 border-t border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#121215] px-4 py-3.5 sm:px-6 sm:py-4">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEditingPlan(null);
+                    setEditDraft(null);
+                  }}
+                  className="rounded-lg border border-zinc-200 dark:border-zinc-800 px-4 py-2 text-xs font-medium text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 whitespace-nowrap"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="submit"
+                  className="rounded-lg kux-btn-primary px-4 py-2 text-xs font-medium whitespace-nowrap"
+                >
+                  Guardar cambios
                 </button>
               </div>
             </form>

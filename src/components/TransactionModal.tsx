@@ -120,7 +120,8 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
   // Smart Credit Card Promotion state (1 Modality + Combinable Accumulable Benefits)
   const [paymentModality, setPaymentModality] = useState<PaymentModality>('one_time');
   const [msiMonths, setMsiMonths] = useState<number>(6);
-  const [customMonths, setCustomMonths] = useState<string>('');
+  const [termInput, setTermInput] = useState<string>('6');
+  const termInputRef = useRef<HTMLInputElement | null>(null);
   const [annualInterestRate, setAnnualInterestRate] = useState<string>('24');
   const [openingFeePct, setOpeningFeePct] = useState<string>('0');
   const [openingFeeFixed, setOpeningFeeFixed] = useState<string>('0');
@@ -184,7 +185,13 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
   const parsedFx = currency === 'MXN' ? 1 : Math.max(0.0001, Number(exchangeRate) || 1);
   const computedMXN = round2(parsedAmountOriginal * parsedFx);
 
-  const activeMonths = customMonths ? Math.max(2, Math.round(Number(customMonths) || 3)) : msiMonths;
+  const activeMonths = useMemo(() => {
+    const parsed = Number(termInput);
+    if (termInput.trim() !== '' && Number.isFinite(parsed) && parsed >= 1) {
+      return Math.min(72, Math.round(parsed));
+    }
+    return Math.max(1, Math.min(72, Math.round(msiMonths || 6)));
+  }, [termInput, msiMonths]);
 
   // Combinable instant discount calculation
   const computedDiscountMXN = useMemo(() => {
@@ -283,7 +290,7 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
   const deferredPreview = useMemo(() => {
     if (!isCreditCardExpense) return null;
     if (paymentModality === 'one_time') return null;
-    if (netPurchaseAfterDiscountMXN <= 0 || activeMonths < 2) return null;
+    if (netPurchaseAfterDiscountMXN <= 0 || activeMonths < 1) return null;
     if (paymentModality === 'deferred_fee') {
       return calculateDeferredFinancing({
         principalMXN: netPurchaseAfterDiscountMXN,
@@ -428,12 +435,12 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
             : 'one_time');
         setPaymentModality(inferredModality);
         if (p.months) {
-          if (STANDARD_MSI_MONTHS.includes(p.months)) {
-            setMsiMonths(p.months);
-            setCustomMonths('');
-          } else {
-            setCustomMonths(String(p.months));
-          }
+          const clampedM = Math.max(1, Math.min(72, Math.round(p.months)));
+          setMsiMonths(clampedM);
+          setTermInput(String(clampedM));
+        } else {
+          setMsiMonths(6);
+          setTermInput('6');
         }
         setAnnualInterestRate(String(p.annualInterestRate ?? 24));
         setOpeningFeePct(String(p.openingFeePct ?? 0));
@@ -573,7 +580,7 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
       setAdjustmentReason('');
       setPaymentModality('one_time');
       setMsiMonths(6);
-      setCustomMonths('');
+      setTermInput('6');
       setAnnualInterestRate('24');
       setOpeningFeePct('0');
       setOpeningFeeFixed('0');
@@ -1537,37 +1544,82 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
                 {/* Modality Parameters (MSI / Deferred with Interest / Deferred with Fee) */}
                 {paymentModality !== 'one_time' && (
                   <div className="space-y-3 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#121215] p-3.5">
-                    <div>
-                      <label className="block text-xs font-medium text-zinc-700 dark:text-zinc-300 mb-1.5">
-                        Plazo de mensualidades
-                      </label>
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        {STANDARD_MSI_MONTHS.map((m) => (
-                          <button
-                            key={m}
-                            type="button"
-                            onClick={() => {
-                              setMsiMonths(m);
-                              setCustomMonths('');
+                    <div className="space-y-2">
+                      <div className="grid grid-cols-1 sm:grid-cols-[1fr_140px] gap-2.5 items-end">
+                        <div>
+                          <label className="block text-xs font-medium text-zinc-700 dark:text-zinc-300 mb-1.5">
+                            Plazos rápidos
+                          </label>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {STANDARD_MSI_MONTHS.map((m) => {
+                              const isSelected = termInput.trim() !== '' && activeMonths === m;
+                              return (
+                                <button
+                                  key={m}
+                                  type="button"
+                                  onClick={() => {
+                                    setMsiMonths(m);
+                                    setTermInput(String(m));
+                                  }}
+                                  className={`rounded-md border px-2.5 py-1.5 font-mono text-xs font-medium tabular-nums transition-colors ${
+                                    isSelected
+                                      ? 'border-emerald-500 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                                      : 'border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-[#09090B] text-zinc-700 dark:text-zinc-300 hover:border-zinc-400'
+                                  }`}
+                                >
+                                  {m}m
+                                </button>
+                              );
+                            })}
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setTermInput('');
+                                requestAnimationFrame(() => termInputRef.current?.focus());
+                              }}
+                              className={`rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                                termInput.trim() === '' || !STANDARD_MSI_MONTHS.includes(activeMonths)
+                                  ? 'border-emerald-500 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                                  : 'border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-[#09090B] text-zinc-700 dark:text-zinc-300 hover:border-zinc-400'
+                              }`}
+                            >
+                              Otro
+                            </button>
+                          </div>
+                        </div>
+                        <div>
+                          <label className="block text-xs font-medium text-zinc-700 dark:text-zinc-300 mb-1.5">
+                            Plazo (meses)
+                          </label>
+                          <input
+                            ref={termInputRef}
+                            type="text"
+                            inputMode="numeric"
+                            pattern="[0-9]*"
+                            value={termInput}
+                            onChange={(e) => {
+                              const cleaned = e.target.value.replace(/\D/g, '').slice(0, 2);
+                              setTermInput(cleaned);
+                              if (cleaned !== '') {
+                                const parsed = Number(cleaned);
+                                if (Number.isFinite(parsed) && parsed >= 1 && parsed <= 72) {
+                                  setMsiMonths(parsed);
+                                }
+                              }
                             }}
-                            className={`rounded-md border px-2.5 py-1 font-mono text-xs font-medium tabular-nums transition-colors ${
-                              !customMonths && msiMonths === m
-                                ? 'border-emerald-500 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
-                                : 'border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-[#09090B] text-zinc-700 dark:text-zinc-300 hover:border-zinc-400'
-                            }`}
-                          >
-                            {m}m
-                          </button>
-                        ))}
-                        <input
-                          type="number"
-                          min={2}
-                          max={72}
-                          value={customMonths}
-                          onChange={(e) => setCustomMonths(e.target.value)}
-                          placeholder="Otro"
-                          className="w-24 rounded-md border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-[#09090B] px-2.5 py-1 font-mono text-xs tabular-nums text-zinc-900 dark:text-zinc-100 focus:border-emerald-500 focus:outline-none"
-                        />
+                            onBlur={() => {
+                              const parsed = Number(termInput);
+                              const clamped =
+                                termInput.trim() !== '' && Number.isFinite(parsed)
+                                  ? Math.max(1, Math.min(72, Math.round(parsed)))
+                                  : Math.max(1, Math.min(72, Math.round(msiMonths || 6)));
+                              setMsiMonths(clamped);
+                              setTermInput(String(clamped));
+                            }}
+                            placeholder="Ej. 13"
+                            className="w-full rounded-md border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-[#09090B] px-2.5 py-1.5 font-mono text-xs tabular-nums text-zinc-900 dark:text-zinc-100 focus:border-emerald-500 focus:outline-none"
+                          />
+                        </div>
                       </div>
                     </div>
 

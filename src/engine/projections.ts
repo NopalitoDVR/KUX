@@ -14,6 +14,7 @@ import {
 } from './businessDays';
 import {
   calculateDeferredFinancing,
+  getActiveCycleAnnualFee,
   getCreditCardAnnualFeeForMonth,
 } from './installments';
 import { MONTHS_SHORT_ES, round2 } from '../utils/format';
@@ -399,14 +400,18 @@ export function compute12MonthProjectionAndSolvency(
       }
     }
 
-    // Credit card annual fees (including IVA) scheduled in this month
+    // Credit card annual fees (including IVA) scheduled in this month (skipping paid/exempt or already-in-revolving current cycle)
     let anualidadesTarjetas = 0;
     for (const card of creditCards) {
       if (card.status !== 'active') continue;
-      const af = getCreditCardAnnualFeeForMonth(card, spec.month);
-      if (af) {
-        anualidadesTarjetas = round2(anualidadesTarjetas + af.totalMXN);
+      const af = getCreditCardAnnualFeeForMonth(card, spec.month, spec.year);
+      if (!af || af.status === 'paid' || af.status === 'exempt') continue;
+      const activeAf = getActiveCycleAnnualFee(card, todayISO);
+      if (activeAf && activeAf.affectsCurrentStatement && activeAf.billingYear === spec.year) {
+        // Already included in current revolving debt balance — do not double count in month cashflow
+        continue;
       }
+      anualidadesTarjetas = round2(anualidadesTarjetas + af.totalMXN);
     }
 
     // Revolving debt service (pay down at least 10% + monthly interest or scheduled card payment if no MSI double-count)

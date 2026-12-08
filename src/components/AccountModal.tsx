@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   X,
   Lock,
@@ -17,6 +17,7 @@ import {
   Account,
   AccountStatus,
   AccountType,
+  AnnualFeeCycleStatus,
   CardRewardAutomationRule,
   CardRewardBenefitType,
   CompoundingFrequency,
@@ -35,6 +36,8 @@ import { computeAccountBalanceMXN } from '../engine/accounting';
 import {
   calculateFeeWithIVA,
   calculateHistoricalMovementPreview,
+  getActiveCycleAnnualFee,
+  getInstallmentPlanStats,
 } from '../engine/installments';
 import {
   addMonthsISO,
@@ -107,11 +110,21 @@ export const AccountModal: React.FC<AccountModalProps> = ({
   const [annualFeeIvaPct, setAnnualFeeIvaPct] = useState('16');
   const [annualFeeMonth, setAnnualFeeMonth] = useState('1');
   const [annualFeeDay, setAnnualFeeDay] = useState('');
+  const [annualFeeSettledYears, setAnnualFeeSettledYears] = useState<
+    Record<string, AnnualFeeCycleStatus>
+  >({});
 
   // Optional existing/historical movements & active promotions on Credit Cards
   const [initialMsiDrafts, setInitialMsiDrafts] = useState<InitialMsiDraft[]>([]);
+  const [managedSyncIds, setManagedSyncIds] = useState<{
+    managedPlanIds: string[];
+    managedTransactionIds: string[];
+  } | null>(null);
   const [historicalIncludeInBalance, setHistoricalIncludeInBalance] = useState(true);
   const [expandedBenefitRowIds, setExpandedBenefitRowIds] = useState<Record<string, boolean>>({});
+  const [termInputs, setTermInputs] = useState<Record<string, string>>({});
+  const [paidInputs, setPaidInputs] = useState<Record<string, string>>({});
+  const termInputRefs = useRef<Record<string, HTMLInputElement | null>>({});
 
   // Revolving Loan fields
   const [loanFrequency, setLoanFrequency] = useState<LoanPaymentFrequency>('monthly');
@@ -144,7 +157,11 @@ export const AccountModal: React.FC<AccountModalProps> = ({
     if (!open) return;
     setError('');
     setInitialMsiDrafts([]);
+    setManagedSyncIds(null);
     setExpandedBenefitRowIds({});
+    setTermInputs({});
+    setPaidInputs({});
+    setAnnualFeeSettledYears({});
 
     if (editingAccount) {
       setType(editingAccount.type);
@@ -190,6 +207,7 @@ export const AccountModal: React.FC<AccountModalProps> = ({
           setAnnualFeeIvaPct(String(af.ivaPct ?? 16));
           setAnnualFeeMonth(String(af.chargeMonth || 1));
           setAnnualFeeDay(af.chargeDay ? String(af.chargeDay) : '');
+          setAnnualFeeSettledYears(af.settledYears ? { ...af.settledYears } : {});
         } else {
           setAnnualFeeEnabled(false);
           setAnnualFeeSectionOpen(false);
@@ -198,7 +216,168 @@ export const AccountModal: React.FC<AccountModalProps> = ({
           setAnnualFeeIvaPct('16');
           setAnnualFeeMonth('1');
           setAnnualFeeDay('');
+          setAnnualFeeSettledYears({});
         }
+
+        // Hydrate ALL active installment plans & credit card expense movements for editing
+        const cardPlans = rawDb.installmentPlans.filter((p) => p.accountId === editingAccount.id);
+        const cardExpenseTxs = rawDb.transactions.filter(
+          (t) => t.accountId === editingAccount.id && t.type === 'expense'
+        );
+        const txById = new Map(cardExpenseTxs.map((t) => [t.id, t]));
+        const coveredTxIds = new Set<string>();
+        const managedPlanIds: string[] = [];
+        const managedTransactionIds: string[] = [];
+        const loadedDrafts: InitialMsiDraft[] = [];
+        const loadedTerms: Record<string, string> = {};
+        const loadedPaid: Record<string, string> = {};
+        const loadedExpandedBenefits: Record<string, boolean> = {};
+
+        for (const plan of cardPlans) {
+          const linkedTx =
+            txById.get(plan.transactionId) ??
+            cardExpenseTxs.find((t) => t.installmentPlanId === plan.id);
+          managedPlanIds.push(plan.id);
+          if (linkedTx) {
+            managedTransactionIds.push(linkedTx.id);
+            coveredTxIds.add(linkedTx.id);
+          }
+
+          const stats = getInstallmentPlanStats(plan);
+          const promo = linkedTx?.promotion;
+          const inferredModality: PaymentModality =
+            plan.kind === 'one_time_deferred' ? 'one_time' : plan.kind;
+          const discountMXN = promo?.discountMXN ?? 0;
+          const originalGrossMXN = linkedTx
+            ? round2(Math.max(linkedTx.amountMXN, plan.originalAmountMXN + discountMXN))
+            : round2(plan.originalAmountMXN + discountMXN);
+
+          let inferredFeeType: 'pct' | 'fixed' = 'pct';
+          let inferredFeeValue = 0;
+          if (promo?.feeType === 'fixed') {
+            inferredFeeType = 'fixed';
+            inferredFeeValue = promo.feeBaseMXN ?? plan.feeBaseMXN ?? plan.openingFeeMXN ?? 0;
+          } else if ((promo?.openingFeePct ?? 0) > 0) {
+            inferredFeeType = 'pct';
+            inferredFeeValue = promo?.openingFeePct ?? 0;
+          } else if ((plan.feeBaseMXN ?? plan.openingFeeMXN) > 0) {
+            inferredFeeType = 'fixed';
+            inferredFeeValue = plan.feeBaseMXN ?? plan.openingFeeMXN;
+          }
+
+          const hasBenefits = Boolean(
+            (promo?.bankBonusPct ?? 0) > 0 ||
+              (promo?.cashbackPct ?? 0) > 0 ||
+              (promo?.discountMXN ?? 0) > 0 ||
+              (promo?.pointsEarned ?? 0) > 0
+          );
+          const rowId = `edit_plan_${plan.id}`;
+          loadedTerms[rowId] = String(Math.max(1, plan.totalMonths));
+          loadedPaid[rowId] = String(stats.paidCount);
+          if (hasBenefits) loadedExpandedBenefits[rowId] = true;
+
+          loadedDrafts.push({
+            id: rowId,
+            existingPlanId: plan.id,
+            existingTransactionId: linkedTx?.id,
+            categoryId: linkedTx?.categoryId,
+            description: plan.description || linkedTx?.description || '',
+            merchant: plan.merchant || linkedTx?.merchant || '',
+            purchaseDate: plan.purchaseDate || linkedTx?.date || getTodayISO(),
+            amountMXN: originalGrossMXN,
+            amountMode: 'total',
+            paymentModality: inferredModality,
+            totalMonths: Math.max(1, plan.totalMonths),
+            remainingMonths: stats.pendingCount,
+            paidCountOverride: stats.paidCount,
+            useManualProgress: true,
+            annualInterestRate: plan.annualInterestRate || promo?.annualInterestRate || 24,
+            feeType: inferredFeeType,
+            feeValue: inferredFeeValue,
+            feeIncludeIVA:
+              promo?.feeIncludeIVA ?? ((plan.feeIVAMXN ?? 0) > 0 || (plan.feeIvaPct ?? 0) > 0),
+            feeIvaPct: promo?.feeIvaPct ?? plan.feeIvaPct ?? 16,
+            payUntilEnabled: Boolean(plan.payUntilDate || (promo?.payUntilEnabled && promo?.payUntilDate)),
+            payUntilDate:
+              plan.payUntilDate ||
+              promo?.payUntilDate ||
+              addMonthsISO(plan.purchaseDate || getTodayISO(), 3),
+            bankBonusPct: promo?.bankBonusPct,
+            cashbackPct: promo?.cashbackPct,
+            discountType: promo?.discountType ?? 'mxn',
+            discountValue:
+              promo?.discountType === 'pct'
+                ? (promo?.discountPct ?? 0)
+                : (promo?.discountMXN ?? 0),
+            pointsEarned: promo?.pointsEarned,
+            promoLabel: promo?.promoLabel ?? plan.promoSummary,
+            includeInCardBalance: linkedTx ? true : !plan.isPreExistingInitial,
+          });
+        }
+
+        for (const tx of cardExpenseTxs) {
+          if (coveredTxIds.has(tx.id)) continue;
+          managedTransactionIds.push(tx.id);
+          const promo = tx.promotion;
+          const inferredModality: PaymentModality =
+            promo?.paymentModality ??
+            (promo?.kind === 'msi' ||
+            promo?.kind === 'deferred_interest' ||
+            promo?.kind === 'deferred_fee'
+              ? promo.kind
+              : 'one_time');
+          const hasBenefits = Boolean(
+            (promo?.bankBonusPct ?? 0) > 0 ||
+              (promo?.cashbackPct ?? 0) > 0 ||
+              (promo?.discountMXN ?? 0) > 0 ||
+              (promo?.pointsEarned ?? 0) > 0
+          );
+          const rowId = `edit_tx_${tx.id}`;
+          const m = Math.max(1, promo?.months ?? 12);
+          loadedTerms[rowId] = String(m);
+          loadedPaid[rowId] = '0';
+          if (hasBenefits) loadedExpandedBenefits[rowId] = true;
+
+          loadedDrafts.push({
+            id: rowId,
+            existingTransactionId: tx.id,
+            categoryId: tx.categoryId,
+            description: tx.description,
+            merchant: tx.merchant,
+            purchaseDate: tx.date,
+            amountMXN: tx.amountMXN,
+            amountMode: 'total',
+            paymentModality: inferredModality,
+            totalMonths: m,
+            remainingMonths: m,
+            annualInterestRate: promo?.annualInterestRate ?? 24,
+            feeType: promo?.feeType ?? 'pct',
+            feeValue:
+              promo?.feeType === 'fixed'
+                ? (promo?.feeBaseMXN ?? promo?.openingFeeMXN ?? 0)
+                : (promo?.openingFeePct ?? 0),
+            feeIncludeIVA: promo?.feeIncludeIVA ?? true,
+            feeIvaPct: promo?.feeIvaPct ?? 16,
+            payUntilEnabled: Boolean(promo?.payUntilEnabled && promo?.payUntilDate),
+            payUntilDate: promo?.payUntilDate || addMonthsISO(tx.date, 3),
+            bankBonusPct: promo?.bankBonusPct,
+            cashbackPct: promo?.cashbackPct,
+            discountType: promo?.discountType ?? 'mxn',
+            discountValue:
+              promo?.discountType === 'pct'
+                ? (promo?.discountPct ?? 0)
+                : (promo?.discountMXN ?? 0),
+            pointsEarned: promo?.pointsEarned,
+            promoLabel: promo?.promoLabel,
+            includeInCardBalance: true,
+          });
+        }
+
+        setInitialMsiDrafts(loadedDrafts);
+        setManagedSyncIds({ managedPlanIds, managedTransactionIds });
+        setTermInputs(loadedTerms);
+        setPaidInputs(loadedPaid);
+        setExpandedBenefitRowIds(loadedExpandedBenefits);
       } else if (editingAccount.type === 'loan') {
         setInstitution(editingAccount.institution);
         setCreditLimit(String(editingAccount.creditLimit));
@@ -267,6 +446,7 @@ export const AccountModal: React.FC<AccountModalProps> = ({
       setAnnualFeeIvaPct('16');
       setAnnualFeeMonth('1');
       setAnnualFeeDay('');
+      setAnnualFeeSettledYears({});
       setHistoricalIncludeInBalance(true);
       setLoanFrequency('monthly');
       setInitialBalance('0');
@@ -287,7 +467,15 @@ export const AccountModal: React.FC<AccountModalProps> = ({
       setUnits('');
       setUnitPrice('');
     }
-  }, [open, editingAccount, defaultType, activeProfile.id, viewScope]);
+  }, [
+    open,
+    editingAccount,
+    defaultType,
+    activeProfile.id,
+    viewScope,
+    rawDb.installmentPlans,
+    rawDb.transactions,
+  ]);
 
   const calculatedBalance = useMemo(
     () => (editingAccount ? computeAccountBalanceMXN(editingAccount, db.transactions) : null),
@@ -327,6 +515,62 @@ export const AccountModal: React.FC<AccountModalProps> = ({
     });
   }, [annualFeeAmount, annualFeeIncludeIVA, annualFeeIvaPct]);
 
+  const activeAnnualFeePreview = useMemo(() => {
+    if (type !== 'credit' || !annualFeeEnabled || annualFeeBreakdown.baseFeeMXN <= 0) return null;
+    const previewCard: CreditAccount = {
+      id: editingAccount?.id ?? 'preview-card',
+      type: 'credit',
+      name: name || 'Tarjeta',
+      bank: bank || 'Banco',
+      creditLimit: Number(creditLimit) || 0,
+      initialDebt: 0,
+      currency,
+      initialExchangeRate: fxNumeric,
+      cutoffDay: parsedCutoffDay,
+      paymentDueDay: parsedPaymentDueDay,
+      ordinaryAnnualRate: Number(ordinaryAnnualRate) || 0,
+      cat: Number(cat) || 0,
+      minPaymentPct: Number(minPaymentPct) || 5,
+      annualFee: {
+        enabled: true,
+        amountWithoutIVAMXN: annualFeeBreakdown.baseFeeMXN,
+        includeIVA: annualFeeIncludeIVA,
+        ivaPct: annualFeeBreakdown.ivaPct,
+        ivaMXN: annualFeeBreakdown.ivaMXN,
+        totalWithIVAMXN: annualFeeBreakdown.totalFeeMXN,
+        chargeMonth: Math.min(12, Math.max(1, Math.round(Number(annualFeeMonth) || 1))),
+        chargeDay:
+          annualFeeDay.trim() !== ''
+            ? Math.min(31, Math.max(1, Math.round(Number(annualFeeDay) || parsedCutoffDay)))
+            : undefined,
+        settledYears: annualFeeSettledYears,
+      },
+      status,
+      createdAt: editingAccount?.createdAt ?? new Date().toISOString(),
+    };
+    return getActiveCycleAnnualFee(previewCard);
+  }, [
+    type,
+    annualFeeEnabled,
+    annualFeeBreakdown,
+    annualFeeIncludeIVA,
+    annualFeeMonth,
+    annualFeeDay,
+    annualFeeSettledYears,
+    editingAccount,
+    name,
+    bank,
+    creditLimit,
+    currency,
+    fxNumeric,
+    parsedCutoffDay,
+    parsedPaymentDueDay,
+    ordinaryAnnualRate,
+    cat,
+    minPaymentPct,
+    status,
+  ]);
+
   const historicalPreviews = useMemo(() => {
     const todayISO = getTodayISO();
     return initialMsiDrafts.map((row) => ({
@@ -350,6 +594,21 @@ export const AccountModal: React.FC<AccountModalProps> = ({
     [historicalPreviews]
   );
 
+  const draftedIncludedBalanceMXN = useMemo(
+    () =>
+      round2(
+        historicalPreviews.reduce(
+          (sum, item) =>
+            sum +
+            (item.preview.valid && (item.row.includeInCardBalance ?? historicalIncludeInBalance)
+              ? item.preview.remainingBalanceMXN
+              : 0),
+          0
+        )
+      ),
+    [historicalPreviews, historicalIncludeInBalance]
+  );
+
   const draftedMonthlyTotalMXN = useMemo(
     () =>
       round2(
@@ -365,7 +624,51 @@ export const AccountModal: React.FC<AccountModalProps> = ({
     [historicalPreviews]
   );
 
-  const totalDeclaredInitialMsiMXN = round2(existingPreMsiTotalMXN + draftedRemainingTotalMXN);
+  const estimatedPostSaveCardDebtMXN = useMemo(() => {
+    const newAnnualFeeImpact =
+      activeAnnualFeePreview && activeAnnualFeePreview.affectsCurrentStatement
+        ? activeAnnualFeePreview.totalMXN
+        : 0;
+    if (editingAccount && editingAccount.type === 'credit' && managedSyncIds) {
+      const managedTxSet = new Set(managedSyncIds.managedTransactionIds);
+      const oldManagedImpact = round2(
+        rawDb.transactions
+          .filter((t) => managedTxSet.has(t.id))
+          .reduce(
+            (sum, t) =>
+              sum +
+              Math.max(
+                0,
+                t.amountMXN -
+                  (t.promotion?.deductedFromCardBalance
+                    ? (t.promotion.creditedCashbackMXN ?? 0)
+                    : 0)
+              ),
+            0
+          )
+      );
+      const oldAnnualFeeInfo = getActiveCycleAnnualFee(editingAccount);
+      const oldAnnualFeeImpact =
+        oldAnnualFeeInfo && oldAnnualFeeInfo.affectsCurrentStatement
+          ? oldAnnualFeeInfo.totalMXN
+          : 0;
+      const base = (calculatedBalance ?? 0) - oldManagedImpact - oldAnnualFeeImpact;
+      return Math.max(0, round2(base + draftedIncludedBalanceMXN + newAnnualFeeImpact));
+    }
+    return Math.max(0, round2(effectiveInitialDebtMXN + draftedIncludedBalanceMXN + newAnnualFeeImpact));
+  }, [
+    activeAnnualFeePreview,
+    editingAccount,
+    managedSyncIds,
+    rawDb.transactions,
+    calculatedBalance,
+    draftedIncludedBalanceMXN,
+    effectiveInitialDebtMXN,
+  ]);
+
+  const totalDeclaredInitialMsiMXN = round2(
+    editingAccount ? draftedRemainingTotalMXN : existingPreMsiTotalMXN + draftedRemainingTotalMXN
+  );
   const resultingRevolvingInitialMXN = Math.max(
     0,
     round2(effectiveInitialDebtMXN - totalDeclaredInitialMsiMXN)
@@ -399,10 +702,13 @@ export const AccountModal: React.FC<AccountModalProps> = ({
 
   const addInitialMsiRow = () => {
     const today = getTodayISO();
+    const newId = generateId('imsi');
+    setTermInputs((prev) => ({ ...prev, [newId]: '12' }));
+    setPaidInputs((prev) => ({ ...prev, [newId]: '0' }));
     setInitialMsiDrafts((prev) => [
       ...prev,
       {
-        id: generateId('imsi'),
+        id: newId,
         description: '',
         merchant: '',
         purchaseDate: today,
@@ -411,6 +717,7 @@ export const AccountModal: React.FC<AccountModalProps> = ({
         paymentModality: 'msi',
         totalMonths: 12,
         remainingMonths: 12,
+        useManualProgress: false,
         annualInterestRate: 24,
         feeType: 'pct',
         feeValue: 6,
@@ -433,6 +740,13 @@ export const AccountModal: React.FC<AccountModalProps> = ({
         if (next.remainingMonths > next.totalMonths) {
           next.remainingMonths = next.totalMonths;
         }
+        if (
+          next.useManualProgress &&
+          next.paidCountOverride !== undefined &&
+          next.paidCountOverride > next.totalMonths
+        ) {
+          next.paidCountOverride = next.totalMonths;
+        }
         return next;
       })
     );
@@ -440,6 +754,16 @@ export const AccountModal: React.FC<AccountModalProps> = ({
 
   const removeInitialMsiRow = (id: string) => {
     setInitialMsiDrafts((prev) => prev.filter((r) => r.id !== id));
+    setTermInputs((prev) => {
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
+    setPaidInputs((prev) => {
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
   };
 
   const handleUnitsOrPriceChange = (nextUnits: string, nextPrice: string) => {
@@ -471,10 +795,31 @@ export const AccountModal: React.FC<AccountModalProps> = ({
 
       const validMsiDrafts = initialMsiDrafts
         .filter((d) => d.description.trim() && (Number(d.amountMXN) || 0) > 0)
-        .map((d) => ({
-          ...d,
-          includeInCardBalance: historicalIncludeInBalance,
-        }));
+        .map((d) => {
+          const rawTerm = termInputs[d.id];
+          const parsedTerm = rawTerm !== undefined && rawTerm.trim() !== '' ? Number(rawTerm) : d.totalMonths;
+          const clampedMonths = Math.max(1, Math.min(72, Math.round(parsedTerm || d.totalMonths || 6)));
+          const rawPaid = paidInputs[d.id];
+          const clampedPaid = d.useManualProgress
+            ? Math.max(
+                0,
+                Math.min(
+                  clampedMonths,
+                  Math.round(
+                    rawPaid !== undefined && rawPaid.trim() !== ''
+                      ? Number(rawPaid) || 0
+                      : d.paidCountOverride ?? 0
+                  )
+                )
+              )
+            : undefined;
+          return {
+            ...d,
+            totalMonths: clampedMonths,
+            paidCountOverride: clampedPaid,
+            includeInCardBalance: d.includeInCardBalance ?? historicalIncludeInBalance,
+          };
+        });
 
       const annualFeePayload =
         annualFeeEnabled && annualFeeBreakdown.baseFeeMXN > 0
@@ -490,6 +835,8 @@ export const AccountModal: React.FC<AccountModalProps> = ({
                 annualFeeDay.trim() !== ''
                   ? Math.min(31, Math.max(1, Math.round(Number(annualFeeDay) || cut)))
                   : undefined,
+              settledYears:
+                Object.keys(annualFeeSettledYears).length > 0 ? annualFeeSettledYears : undefined,
             }
           : undefined;
 
@@ -529,7 +876,8 @@ export const AccountModal: React.FC<AccountModalProps> = ({
       if (editingAccount) {
         updateAccount(
           { ...payload, id: editingAccount.id, createdAt: editingAccount.createdAt },
-          validMsiDrafts
+          validMsiDrafts,
+          managedSyncIds ?? undefined
         );
       } else {
         addAccount(payload, validMsiDrafts);
@@ -926,12 +1274,14 @@ export const AccountModal: React.FC<AccountModalProps> = ({
                     <Layers className="h-4 w-4 text-emerald-500 shrink-0" />
                     <div className="min-w-0">
                       <div className="text-xs font-semibold text-zinc-900 dark:text-zinc-100">
-                        Movimientos / promociones ya existentes en esta tarjeta (opcional)
+                        {editingAccount
+                          ? `Deudas, movimientos y promociones vinculadas (${initialMsiDrafts.length})`
+                          : 'Movimientos / promociones ya existentes en esta tarjeta (opcional)'}
                       </div>
                       <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
-                        Registra compras previas a MSI, con intereses, con comisión + IVA o “Pagar
-                        hasta…”. KUX calcula automáticamente cuántas cuotas ya pasaron y tu saldo
-                        remanente real.
+                        {editingAccount
+                          ? 'Edita cualquier campo (concepto, fecha, monto, modalidad, plazo, cuotas pagadas, "Pagar hasta…" o beneficios) o elimina registros; al guardar se recalcula tu saldo y proyecciones al instante.'
+                          : 'Registra compras previas a MSI, con intereses, con comisión + IVA o “Pagar hasta…”. KUX calcula automáticamente cuántas cuotas ya pasaron y tu saldo remanente real.'}
                       </p>
                     </div>
                   </div>
@@ -948,19 +1298,27 @@ export const AccountModal: React.FC<AccountModalProps> = ({
                 {initialMsiDrafts.length > 0 && (
                   <>
                     {/* Balance integration rule */}
-                    <label className="flex items-start gap-2 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#121215] px-3 py-2 text-[11px] text-zinc-700 dark:text-zinc-300 cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={historicalIncludeInBalance}
-                        onChange={(e) => setHistoricalIncludeInBalance(e.target.checked)}
-                        className="mt-0.5 h-3.5 w-3.5 accent-emerald-600"
-                      />
-                      <span>
-                        <strong>Sumar el saldo remanente real a la deuda de la tarjeta</strong>{' '}
-                        (desmárcalo solo si ese saldo pendiente ya está incluido dentro de tu "Deuda
-                        inicial" declarada arriba, para evitar duplicarlo).
-                      </span>
-                    </label>
+                    {!editingAccount && (
+                      <label className="flex items-start gap-2 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#121215] px-3 py-2 text-[11px] text-zinc-700 dark:text-zinc-300 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={historicalIncludeInBalance}
+                          onChange={(e) => {
+                            const checked = e.target.checked;
+                            setHistoricalIncludeInBalance(checked);
+                            setInitialMsiDrafts((prev) =>
+                              prev.map((r) => ({ ...r, includeInCardBalance: checked }))
+                            );
+                          }}
+                          className="mt-0.5 h-3.5 w-3.5 accent-emerald-600"
+                        />
+                        <span>
+                          <strong>Sumar el saldo remanente real a la deuda de la tarjeta</strong>{' '}
+                          (desmárcalo solo si ese saldo pendiente ya está incluido dentro de tu
+                          "Deuda inicial" declarada arriba, para evitar duplicarlo).
+                        </span>
+                      </label>
+                    )}
 
                     <div className="space-y-3">
                       {historicalPreviews.map(({ row, preview }, idx) => {
@@ -1063,19 +1421,38 @@ export const AccountModal: React.FC<AccountModalProps> = ({
                                     Plazo (meses)
                                   </label>
                                   <input
-                                    type="number"
-                                    min={2}
-                                    max={72}
-                                    value={row.totalMonths}
-                                    onChange={(e) =>
-                                      updateInitialMsiRow(row.id, {
-                                        totalMonths: Math.max(
-                                          2,
-                                          Math.round(Number(e.target.value) || 6)
-                                        ),
-                                      })
-                                    }
-                                    className="w-full rounded-md border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-[#09090B] px-2.5 py-1.5 font-mono text-xs tabular-nums text-zinc-900 dark:text-zinc-100"
+                                    ref={(el) => {
+                                      termInputRefs.current[row.id] = el;
+                                    }}
+                                    type="text"
+                                    inputMode="numeric"
+                                    pattern="[0-9]*"
+                                    value={termInputs[row.id] ?? String(row.totalMonths)}
+                                    onChange={(e) => {
+                                      const cleaned = e.target.value.replace(/\D/g, '').slice(0, 2);
+                                      setTermInputs((prev) => ({ ...prev, [row.id]: cleaned }));
+                                      if (cleaned !== '') {
+                                        const parsed = Number(cleaned);
+                                        if (Number.isFinite(parsed) && parsed >= 1 && parsed <= 72) {
+                                          updateInitialMsiRow(row.id, { totalMonths: parsed });
+                                        }
+                                      }
+                                    }}
+                                    onBlur={() => {
+                                      const raw = termInputs[row.id] ?? String(row.totalMonths);
+                                      const parsed = Number(raw);
+                                      const clamped =
+                                        raw.trim() !== '' && Number.isFinite(parsed)
+                                          ? Math.max(1, Math.min(72, Math.round(parsed)))
+                                          : Math.max(1, Math.min(72, Math.round(row.totalMonths || 6)));
+                                      setTermInputs((prev) => ({
+                                        ...prev,
+                                        [row.id]: String(clamped),
+                                      }));
+                                      updateInitialMsiRow(row.id, { totalMonths: clamped });
+                                    }}
+                                    placeholder="Ej. 13"
+                                    className="w-full rounded-md border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-[#09090B] px-2.5 py-1.5 font-mono text-xs tabular-nums text-zinc-900 dark:text-zinc-100 focus:border-emerald-500 focus:outline-none"
                                   />
                                 </div>
                               ) : (
@@ -1085,26 +1462,115 @@ export const AccountModal: React.FC<AccountModalProps> = ({
                               )}
                             </div>
 
-                            {/* Quick Term Chips for installments */}
+                            {/* Quick Term Chips + Custom "Otro" + Editable Paid Installments */}
                             {modality !== 'one_time' && (
-                              <div className="flex flex-wrap items-center gap-1.5">
-                                <span className="text-[11px] text-zinc-500">Plazos rápidos:</span>
-                                {[3, 6, 9, 12, 18, 24].map((m) => (
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span className="text-[11px] text-zinc-500">Plazos rápidos:</span>
+                                  {[3, 6, 9, 12, 18, 24].map((m) => {
+                                    const currentRaw = termInputs[row.id] ?? String(row.totalMonths);
+                                    const isActive = currentRaw.trim() !== '' && row.totalMonths === m;
+                                    return (
+                                      <button
+                                        key={m}
+                                        type="button"
+                                        onClick={() => {
+                                          setTermInputs((prev) => ({ ...prev, [row.id]: String(m) }));
+                                          updateInitialMsiRow(row.id, { totalMonths: m });
+                                        }}
+                                        className={`rounded border px-2 py-0.5 font-mono text-[11px] tabular-nums ${
+                                          isActive
+                                            ? 'border-emerald-500 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                                            : 'border-zinc-200 dark:border-zinc-800 text-zinc-600 dark:text-zinc-400 hover:border-zinc-400'
+                                        }`}
+                                      >
+                                        {m}m
+                                      </button>
+                                    );
+                                  })}
                                   <button
-                                    key={m}
                                     type="button"
-                                    onClick={() =>
-                                      updateInitialMsiRow(row.id, { totalMonths: m })
-                                    }
-                                    className={`rounded border px-2 py-0.5 font-mono text-[11px] tabular-nums ${
-                                      row.totalMonths === m
+                                    onClick={() => {
+                                      setTermInputs((prev) => ({ ...prev, [row.id]: '' }));
+                                      requestAnimationFrame(() =>
+                                        termInputRefs.current[row.id]?.focus()
+                                      );
+                                    }}
+                                    className={`rounded border px-2 py-0.5 text-[11px] font-medium ${
+                                      (termInputs[row.id] ?? String(row.totalMonths)).trim() === '' ||
+                                      ![3, 6, 9, 12, 18, 24].includes(row.totalMonths)
                                         ? 'border-emerald-500 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
-                                        : 'border-zinc-200 dark:border-zinc-800 text-zinc-600 dark:text-zinc-400'
+                                        : 'border-zinc-200 dark:border-zinc-800 text-zinc-600 dark:text-zinc-400 hover:border-zinc-400'
                                     }`}
                                   >
-                                    {m}m
+                                    Otro
                                   </button>
-                                ))}
+                                </div>
+
+                                <div className="flex items-center gap-1.5 text-[11px]">
+                                  <span className="text-zinc-500">Cuotas pagadas:</span>
+                                  <input
+                                    type="text"
+                                    inputMode="numeric"
+                                    pattern="[0-9]*"
+                                    value={
+                                      row.useManualProgress
+                                        ? (paidInputs[row.id] ?? String(row.paidCountOverride ?? preview.paidCount))
+                                        : String(preview.paidCount)
+                                    }
+                                    onChange={(e) => {
+                                      const cleaned = e.target.value.replace(/\D/g, '').slice(0, 2);
+                                      setPaidInputs((prev) => ({ ...prev, [row.id]: cleaned }));
+                                      if (cleaned !== '') {
+                                        const parsed = Math.max(
+                                          0,
+                                          Math.min(row.totalMonths, Number(cleaned) || 0)
+                                        );
+                                        updateInitialMsiRow(row.id, {
+                                          useManualProgress: true,
+                                          paidCountOverride: parsed,
+                                        });
+                                      } else {
+                                        updateInitialMsiRow(row.id, {
+                                          useManualProgress: true,
+                                          paidCountOverride: 0,
+                                        });
+                                      }
+                                    }}
+                                    onBlur={() => {
+                                      if (!row.useManualProgress) return;
+                                      const parsed = Math.max(
+                                        0,
+                                        Math.min(
+                                          row.totalMonths,
+                                          Math.round(Number(paidInputs[row.id] ?? row.paidCountOverride ?? 0) || 0)
+                                        )
+                                      );
+                                      setPaidInputs((prev) => ({ ...prev, [row.id]: String(parsed) }));
+                                      updateInitialMsiRow(row.id, {
+                                        useManualProgress: true,
+                                        paidCountOverride: parsed,
+                                      });
+                                    }}
+                                    className="w-12 rounded border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-[#09090B] px-1.5 py-0.5 text-center font-mono text-[11px] tabular-nums text-zinc-900 dark:text-zinc-100 focus:border-emerald-500 focus:outline-none"
+                                  />
+                                  <span className="font-mono text-zinc-500">/{row.totalMonths}</span>
+                                  {row.useManualProgress && (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        updateInitialMsiRow(row.id, {
+                                          useManualProgress: false,
+                                          paidCountOverride: undefined,
+                                        })
+                                      }
+                                      className="rounded border border-zinc-200 dark:border-zinc-700 px-1.5 py-0.5 text-[10px] text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100"
+                                      title="Recalcular cuotas pagadas automáticamente según fecha de compra y día de corte"
+                                    >
+                                      Auto
+                                    </button>
+                                  )}
+                                </div>
                               </div>
                             )}
 
@@ -1405,16 +1871,13 @@ export const AccountModal: React.FC<AccountModalProps> = ({
                       </div>
                       <div>
                         <span className="text-zinc-500 block">
-                          {historicalIncludeInBalance ? 'Deuda estimada tarjeta' : 'Saldo revolvente'}
+                          {editingAccount || historicalIncludeInBalance
+                            ? 'Deuda estimada tarjeta'
+                            : 'Saldo revolvente'}
                         </span>
                         <span className="font-mono font-semibold tabular-nums text-amber-600 dark:text-amber-400">
-                          {historicalIncludeInBalance
-                            ? formatMXN(
-                                round2(
-                                  (calculatedBalance ?? effectiveInitialDebtMXN) +
-                                    draftedRemainingTotalMXN
-                                )
-                              )
+                          {editingAccount || historicalIncludeInBalance
+                            ? formatMXN(estimatedPostSaveCardDebtMXN)
                             : formatMXN(resultingRevolvingInitialMXN)}
                         </span>
                       </div>
@@ -1762,29 +2225,90 @@ export const AccountModal: React.FC<AccountModalProps> = ({
                         </div>
 
                         {annualFeeBreakdown.baseFeeMXN > 0 && (
-                          <div className="grid grid-cols-3 gap-2 rounded-lg border border-amber-500/25 bg-amber-500/5 px-3 py-2.5 text-xs">
-                            <div>
-                              <span className="text-[11px] text-zinc-500 block">
-                                Anualidad sin IVA
-                              </span>
-                              <span className="font-mono font-semibold tabular-nums text-zinc-900 dark:text-zinc-100">
-                                {formatMXN(annualFeeBreakdown.baseFeeMXN)}
-                              </span>
+                          <div className="space-y-2.5">
+                            <div className="grid grid-cols-3 gap-2 rounded-lg border border-amber-500/25 bg-amber-500/5 px-3 py-2.5 text-xs">
+                              <div>
+                                <span className="text-[11px] text-zinc-500 block">
+                                  Anualidad sin IVA
+                                </span>
+                                <span className="font-mono font-semibold tabular-nums text-zinc-900 dark:text-zinc-100">
+                                  {formatMXN(annualFeeBreakdown.baseFeeMXN)}
+                                </span>
+                              </div>
+                              <div>
+                                <span className="text-[11px] text-zinc-500 block">
+                                  IVA ({annualFeeBreakdown.ivaPct}%)
+                                </span>
+                                <span className="font-mono font-semibold tabular-nums text-amber-600 dark:text-amber-400">
+                                  +{formatMXN(annualFeeBreakdown.ivaMXN)}
+                                </span>
+                              </div>
+                              <div>
+                                <span className="text-[11px] text-zinc-500 block">Total con IVA</span>
+                                <span className="font-mono font-bold tabular-nums text-amber-700 dark:text-amber-300">
+                                  {formatMXN(annualFeeBreakdown.totalFeeMXN)}
+                                </span>
+                              </div>
                             </div>
-                            <div>
-                              <span className="text-[11px] text-zinc-500 block">
-                                IVA ({annualFeeBreakdown.ivaPct}%)
-                              </span>
-                              <span className="font-mono font-semibold tabular-nums text-amber-600 dark:text-amber-400">
-                                +{formatMXN(annualFeeBreakdown.ivaMXN)}
-                              </span>
-                            </div>
-                            <div>
-                              <span className="text-[11px] text-zinc-500 block">Total con IVA</span>
-                              <span className="font-mono font-bold tabular-nums text-amber-700 dark:text-amber-300">
-                                {formatMXN(annualFeeBreakdown.totalFeeMXN)}
-                              </span>
-                            </div>
+
+                            {activeAnnualFeePreview && (
+                              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#121215] px-3 py-2 text-[11px]">
+                                <div className="min-w-0">
+                                  <span className="font-medium text-zinc-900 dark:text-zinc-100">
+                                    Ciclo {activeAnnualFeePreview.billingYear} (cobro{' '}
+                                    {formatDateES(activeAnnualFeePreview.chargeDate)}):
+                                  </span>{' '}
+                                  {activeAnnualFeePreview.affectsCurrentStatement ? (
+                                    <span className="text-amber-600 dark:text-amber-400 font-medium">
+                                      Se suma al saldo usado y al PNGI del ciclo vigente
+                                    </span>
+                                  ) : activeAnnualFeePreview.status === 'paid' ? (
+                                    <span className="text-emerald-600 dark:text-emerald-400 font-medium">
+                                      Marcada como pagada
+                                    </span>
+                                  ) : activeAnnualFeePreview.status === 'exempt' ? (
+                                    <span className="text-zinc-500 font-medium">
+                                      Marcada como exenta
+                                    </span>
+                                  ) : (
+                                    <span className="text-zinc-500">
+                                      Programada para el próximo cobro anual
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="flex items-center gap-1 shrink-0">
+                                  {(
+                                    [
+                                      { id: 'pending', label: 'Pendiente' },
+                                      { id: 'paid', label: 'Pagada' },
+                                      { id: 'exempt', label: 'Exenta' },
+                                    ] as const
+                                  ).map((opt) => (
+                                    <button
+                                      key={opt.id}
+                                      type="button"
+                                      onClick={() =>
+                                        setAnnualFeeSettledYears((prev) => ({
+                                          ...prev,
+                                          [String(activeAnnualFeePreview.billingYear)]: opt.id,
+                                        }))
+                                      }
+                                      className={`rounded border px-2 py-0.5 text-[10px] font-medium transition-colors ${
+                                        activeAnnualFeePreview.status === opt.id
+                                          ? opt.id === 'pending'
+                                            ? 'border-amber-500 bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                                            : opt.id === 'paid'
+                                              ? 'border-emerald-500 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                                              : 'border-zinc-500 bg-zinc-500/15 text-zinc-700 dark:text-zinc-200'
+                                          : 'border-zinc-200 dark:border-zinc-800 text-zinc-500 hover:border-zinc-400'
+                                      }`}
+                                    >
+                                      {opt.label}
+                                    </button>
+                                  ))}
+                                </div>
+                              </div>
+                            )}
                           </div>
                         )}
                       </div>
