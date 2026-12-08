@@ -20,8 +20,17 @@ function getInitials(name: string): string {
   return (parts[0][0] + parts[1][0]).toUpperCase();
 }
 
+export type ProfileAvatarData =
+  | FamilyProfile
+  | {
+      nombre: string;
+      colorTag?: string;
+      temaColor?: FamilyProfile['temaColor'];
+      fotoPerfil?: string;
+    };
+
 interface ProfileAvatarProps {
-  profile?: FamilyProfile | null;
+  profile?: ProfileAvatarData | null;
   size?: AvatarSize;
   className?: string;
 }

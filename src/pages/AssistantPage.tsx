@@ -117,16 +117,11 @@ export const AssistantPage: React.FC = () => {
             {DETERMINISTIC_TOOLS_LIST.map((tool) => (
               <div
                 key={tool.name}
-                className="rounded-lg border border-zinc-200/80 dark:border-zinc-800/80 bg-zinc-50 dark:bg-[#09090B] px-3 py-2"
+                className="rounded-lg border border-zinc-200/80 dark:border-zinc-800/80 bg-zinc-50 dark:bg-[#09090B] px-3 py-2.5"
               >
-                <div className="flex items-center justify-between gap-2">
-                  <span className="font-mono text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
-                    {tool.name}
-                  </span>
-                  <span className="text-[10px] text-zinc-500 truncate">
-                    {ASSISTANT_TOOL_LABELS[tool.name]}
-                  </span>
-                </div>
+                <h4 className="text-xs font-semibold text-emerald-700 dark:text-emerald-400 leading-snug">
+                  {ASSISTANT_TOOL_LABELS[tool.name]}
+                </h4>
                 <p className="mt-0.5 text-[11px] text-zinc-500 leading-snug">{tool.desc}</p>
               </div>
             ))}

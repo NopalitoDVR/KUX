@@ -71,6 +71,13 @@ import {
   ImportTransactionDraft,
 } from '../services/excelService';
 import { isSupabaseConfigured, supabase } from '../services/supabaseClient';
+import { authenticateBiometricForProfile } from '../services/biometrics';
+import {
+  DeviceProfileEntry,
+  loadDeviceProfiles,
+  rememberDeviceProfile,
+  removeRememberedDeviceProfile,
+} from '../services/deviceProfiles';
 import {
   createOrUpdateConnectionRemote,
   deleteConnectionRemote,
@@ -187,7 +194,16 @@ interface FinanceContextValue {
   visibleOwnerIds: Set<string>;
   activeChartColors: KuxChartColors;
   isLocked: boolean;
+  deviceProfiles: DeviceProfileEntry[];
   unlockProfile: (profileId: string) => void;
+  unlockDeviceProfileWithPin: (
+    profileId: string,
+    pin: string
+  ) => Promise<{ ok: boolean; message?: string }>;
+  unlockDeviceProfileWithBiometrics: (
+    profileId: string
+  ) => Promise<{ ok: boolean; message?: string }>;
+  removeDeviceProfile: (profileId: string) => void;
   lockApp: () => void;
   setRequireLockOnStart: (enabled: boolean) => void;
   setWebNotificationsEnabled: (enabled: boolean) => void;
@@ -456,6 +472,9 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const [rawDb, setRawDb] = useState<FinanceDatabase>(() => createEmptyDatabase('dark'));
   const [loading, setLoading] = useState(true);
   const [isLocked, setIsLocked] = useState<boolean>(() => !readValidActiveSession());
+  const [deviceProfiles, setDeviceProfiles] = useState<DeviceProfileEntry[]>(() =>
+    loadDeviceProfiles()
+  );
   const [activeRoute, setActiveRoute] = useState<NavigationRoute>('dashboard');
   const [toast, setToast] = useState<ToastMessage | null>(null);
 
@@ -466,6 +485,19 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
   );
   const [pendingGoogleAuthUser, setPendingGoogleAuthUser] =
     useState<PendingGoogleAuthUser | null>(null);
+
+  const persistDeviceProfile = useCallback(
+    (profile: FamilyProfile, options?: { explicitBiometricUpdate?: boolean }) => {
+      const next = rememberDeviceProfile(profile, options);
+      setDeviceProfiles(next);
+    },
+    []
+  );
+
+  const removeDeviceProfile = useCallback((profileId: string) => {
+    const next = removeRememberedDeviceProfile(profileId);
+    setDeviceProfiles(next);
+  }, []);
 
   const rawDbRef = useRef<FinanceDatabase>(rawDb);
   rawDbRef.current = rawDb;
@@ -506,6 +538,16 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   const performFullSignOut = useCallback(
     async (message?: string) => {
+      // Preserve the current device profile & linked WebAuthn credential before clearing the active session
+      const currentOwnerId =
+        cloudSessionUserIdRef.current || rawDbRef.current.settings.activeProfileId;
+      const currentOwnerProfile = rawDbRef.current.profiles.find(
+        (p) => p.id === currentOwnerId && p.rol !== 'Miembro'
+      );
+      if (currentOwnerProfile) {
+        persistDeviceProfile(currentOwnerProfile);
+      }
+
       clearPersistedSession();
       await signOutSupabase();
       setCloudSessionUserId(null);
@@ -517,7 +559,7 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
         notify(message, 'info');
       }
     },
-    [notify]
+    [notify, persistDeviceProfile]
   );
 
   // Track user interaction (throttled every 15s) and enforce 10-minute inactivity auto-logout
@@ -582,6 +624,16 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
     const bootstrap = async () => {
       const loaded = await storageRepository.load();
       if (!mounted) return;
+
+      // Seed kux_device_profiles once for existing users on this device (excluding linked circle members)
+      if (loadDeviceProfiles().length === 0 && loaded.profiles.length > 0) {
+        const ownProfiles = loaded.profiles.filter(
+          (p) => p.rol === 'Admin' || p.id === loaded.settings.activeProfileId
+        );
+        for (const ownProf of ownProfiles) {
+          persistDeviceProfile(ownProf);
+        }
+      }
 
       const validPersisted = readValidActiveSession();
 
@@ -664,6 +716,9 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
         }
 
         if (hydrated.db) {
+          if (hydrated.ownProfile) {
+            persistDeviceProfile(hydrated.ownProfile);
+          }
           markSessionActive(session.user.id, 'cloud');
           setRawDb(hydrated.db);
           void storageRepository.save(hydrated.db);
@@ -720,6 +775,9 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
             });
             setIsLocked(true);
           } else if (hydrated.db) {
+            if (hydrated.ownProfile) {
+              persistDeviceProfile(hydrated.ownProfile);
+            }
             markSessionActive(session.user.id, 'cloud');
             setPendingGoogleAuthUser(null);
             setRawDb(hydrated.db);
@@ -894,6 +952,9 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
       }
 
       if (hydrated.db) {
+        if (hydrated.ownProfile) {
+          persistDeviceProfile(hydrated.ownProfile);
+        }
         setRawDb(hydrated.db);
         void storageRepository.save(hydrated.db);
         setCloudSyncState('synced');
@@ -904,7 +965,7 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
       notify(`Sesión sincronizada con Supabase (${hydrated.ownProfile?.nombre ?? email}).`);
       return { ok: true };
     },
-    [notify]
+    [notify, persistDeviceProfile]
   );
 
   const signInWithGoogleOAuth = useCallback(async (): Promise<{
@@ -1004,12 +1065,17 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
         return next;
       });
 
+      if (input.email.trim() && /^\d{4}$/.test(input.pin)) {
+        void updateSupabaseAuthPin(input.email.trim(), input.pin);
+      }
+
+      persistDeviceProfile(created);
       markSessionActive(userId, 'cloud');
       setIsLocked(false);
       notify(`Cuenta vinculada con Google. Tu código de vínculo es ${linkCode}.`);
       return { ok: true, profile: created };
     },
-    [notify, pendingGoogleAuthUser?.id, scheduleVaultSync]
+    [notify, pendingGoogleAuthUser?.id, persistDeviceProfile, scheduleVaultSync]
   );
 
   const signOutCloudSession = useCallback(async () => {
@@ -1042,12 +1108,120 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
           theme: target.modoOscuro ?? prev.settings.theme,
         },
       }));
+      persistDeviceProfile(target);
       const mode: 'cloud' | 'local' =
         isSupabaseConfigured && cloudSessionUserIdRef.current === target.id ? 'cloud' : 'local';
       markSessionActive(target.id, mode);
       setIsLocked(false);
     },
-    [commit]
+    [commit, persistDeviceProfile]
+  );
+
+  const unlockDeviceProfileWithPin = useCallback(
+    async (profileId: string, pin: string): Promise<{ ok: boolean; message?: string }> => {
+      if (!/^\d{4}$/.test(pin)) {
+        return { ok: false, message: 'Ingresa tu PIN de 4 dígitos.' };
+      }
+      const savedEntry = loadDeviceProfiles().find((p) => p.id === profileId);
+      const localProfile = rawDbRef.current.profiles.find((p) => p.id === profileId);
+      const expectedPin = savedEntry?.pin ?? localProfile?.pin;
+      const emailToAuth = savedEntry?.email ?? localProfile?.email;
+      const provider = savedEntry?.authProvider ?? localProfile?.authProvider ?? 'manual';
+
+      // Local mode or active cloud session already matches this profile
+      if (!isSupabaseConfigured || cloudSessionUserIdRef.current === profileId) {
+        if (!expectedPin || pin !== expectedPin) {
+          return { ok: false, message: 'PIN incorrecto. Intenta de nuevo.' };
+        }
+        unlockProfile(profileId);
+        return { ok: true };
+      }
+
+      // Cloud mode with expired/closed Supabase session -> re-authenticate directly with remembered email + PIN
+      if (emailToAuth) {
+        const cloudRes = await signInWithEmailPassword(emailToAuth, pin);
+        if (cloudRes.ok) {
+          return { ok: true };
+        }
+        // Fallback for legacy Google OAuth accounts whose PIN hasn't been synced as Supabase password yet
+        if (provider === 'google' && expectedPin && pin === expectedPin && localProfile) {
+          unlockProfile(profileId);
+          notify(
+            'Sesión desbloqueada en este dispositivo. Usa "Continuar con Google" si deseas sincronizar en la nube.',
+            'info'
+          );
+          return { ok: true };
+        }
+        return { ok: false, message: 'PIN incorrecto. Intenta de nuevo.' };
+      }
+
+      if (expectedPin && pin === expectedPin && localProfile) {
+        unlockProfile(profileId);
+        return { ok: true };
+      }
+
+      return { ok: false, message: 'PIN incorrecto. Intenta de nuevo.' };
+    },
+    [notify, signInWithEmailPassword, unlockProfile]
+  );
+
+  const unlockDeviceProfileWithBiometrics = useCallback(
+    async (profileId: string): Promise<{ ok: boolean; message?: string }> => {
+      const savedEntry = loadDeviceProfiles().find((p) => p.id === profileId);
+      const localProfile = rawDbRef.current.profiles.find((p) => p.id === profileId);
+      const biometricCredentialId =
+        savedEntry?.biometricCredentialId ?? localProfile?.biometricCredentialId;
+      const biometricEnabled = Boolean(
+        (savedEntry?.biometricEnabled ?? localProfile?.biometricEnabled) && biometricCredentialId
+      );
+      const displayName = savedEntry?.nombre ?? localProfile?.nombre ?? 'Usuario KUX';
+
+      const bioRes = await authenticateBiometricForProfile({
+        biometricEnabled,
+        biometricCredentialId,
+      });
+      if (!bioRes.ok) {
+        return { ok: false, message: bioRes.message };
+      }
+
+      if (!isSupabaseConfigured || cloudSessionUserIdRef.current === profileId) {
+        unlockProfile(profileId);
+        notify(`Sesión desbloqueada con biometría (${displayName}).`, 'success');
+        return { ok: true };
+      }
+
+      const emailToAuth = savedEntry?.email ?? localProfile?.email;
+      const savedPin = savedEntry?.pin ?? localProfile?.pin;
+      const provider = savedEntry?.authProvider ?? localProfile?.authProvider ?? 'manual';
+
+      if (emailToAuth && savedPin && /^\d{4}$/.test(savedPin)) {
+        const cloudRes = await signInWithEmailPassword(emailToAuth, savedPin);
+        if (cloudRes.ok) {
+          return { ok: true };
+        }
+      }
+
+      if (localProfile) {
+        unlockProfile(profileId);
+        notify(
+          provider === 'google'
+            ? `Sesión desbloqueada con biometría (${displayName}).`
+            : `Sesión desbloqueada con biometría (${displayName}) en modo local.`,
+          'success'
+        );
+        return { ok: true };
+      }
+
+      if (provider === 'google') {
+        return signInWithGoogleOAuth();
+      }
+
+      return {
+        ok: false,
+        message: 'Biometría verificada, pero ingresa tu PIN para reconectar tu sesión en la nube.',
+      };
+    },
+    [notify, signInWithEmailPassword, signInWithGoogleOAuth, unlockProfile]
   );
 
   const lockApp = useCallback(() => {
@@ -1173,6 +1347,7 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
           scheduleVaultSync(next, supaRes.user!.id);
           return next;
         });
+        persistDeviceProfile(createdCloud);
         markSessionActive(supaRes.user.id, 'cloud');
         setIsLocked(false);
         notify(`Cuenta sincronizada creada para ${createdCloud.nombre} (${linkCode}).`);
@@ -1213,12 +1388,13 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
           viewScope: { mode: 'individual', profileId: created.id },
         },
       }));
+      persistDeviceProfile(created);
       markSessionActive(created.id, 'local');
       setIsLocked(false);
       notify(`Cuenta creada para ${created.nombre}. Tu código de vínculo es ${linkCode}.`);
       return { ok: true, profile: created };
     },
-    [commit, notify, scheduleVaultSync]
+    [commit, notify, persistDeviceProfile, scheduleVaultSync]
   );
 
   const addProfile = useCallback(
@@ -1261,6 +1437,13 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
             : prev.settings,
         };
       });
+      const isDeviceOwned =
+        updated.id === rawDbRef.current.settings.activeProfileId ||
+        updated.id === cloudSessionUserIdRef.current ||
+        loadDeviceProfiles().some((p) => p.id === updated.id);
+      if (isDeviceOwned) {
+        persistDeviceProfile(updated, { explicitBiometricUpdate: true });
+      }
       if (isSupabaseConfigured && cloudSessionUserIdRef.current === updated.id) {
         void upsertProfileRow({
           id: updated.id,
@@ -1277,7 +1460,7 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
       }
       notify(`Perfil "${updated.nombre}" actualizado.`);
     },
-    [commit, notify]
+    [commit, notify, persistDeviceProfile]
   );
 
   const deleteProfile = useCallback(
@@ -3437,7 +3620,11 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
     visibleOwnerIds,
     activeChartColors,
     isLocked,
+    deviceProfiles,
     unlockProfile,
+    unlockDeviceProfileWithPin,
+    unlockDeviceProfileWithBiometrics,
+    removeDeviceProfile,
     lockApp,
     setRequireLockOnStart,
     setWebNotificationsEnabled,

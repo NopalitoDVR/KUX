@@ -22,6 +22,7 @@ import {
 } from '../types/finance';
 import { isSupabaseConfigured, supabase } from './supabaseClient';
 import { normalizeDatabase } from './storage';
+import { getDeviceProfileById } from './deviceProfiles';
 import { generateDeterministicLinkCode, normalizeLinkCode } from '../utils/linkCode';
 import { DEFAULT_CATEGORIES, DEFAULT_EXCHANGE_RATES } from '../utils/format';
 
@@ -995,8 +996,38 @@ export async function hydrateCloudWorkspace(
     }
   }
 
-  // Keep any local biometric credentials saved on this device
+  // Keep any local biometric credentials saved on this device (rawDb + kux_device_profiles)
   const localProfileMap = new Map(currentLocalDb.profiles.map((p) => [p.id, p]));
+  const rememberedOwn = getDeviceProfileById(ownRow.id);
+  const existingLocalOwn = localProfileMap.get(ownRow.id);
+  const mergedExistingOwn: FamilyProfile | undefined = existingLocalOwn
+    ? {
+        ...existingLocalOwn,
+        biometricCredentialId:
+          existingLocalOwn.biometricCredentialId ?? rememberedOwn?.biometricCredentialId,
+        biometricEnabled:
+          existingLocalOwn.biometricEnabled ?? rememberedOwn?.biometricEnabled,
+      }
+    : rememberedOwn
+      ? {
+          id: rememberedOwn.id,
+          nombre: rememberedOwn.nombre,
+          grupo: 'Personal',
+          rol: 'Admin',
+          pin: rememberedOwn.pin,
+          email: rememberedOwn.email,
+          linkCode: rememberedOwn.linkCode,
+          fotoPerfil: rememberedOwn.fotoPerfil,
+          temaColor: rememberedOwn.temaColor ?? 'emerald',
+          modoOscuro: currentLocalDb.settings.theme,
+          fondoPantalla: { type: 'preset', value: 'none', opacity: 0.25, blur: 4 },
+          biometricCredentialId: rememberedOwn.biometricCredentialId,
+          biometricEnabled: rememberedOwn.biometricEnabled,
+          colorTag: rememberedOwn.colorTag ?? '#10B981',
+          createdAt: new Date().toISOString(),
+        }
+      : undefined;
+
   const authProvider: FamilyProfile['authProvider'] =
     sessionUser.app_metadata?.provider === 'google' ? 'google' : 'manual';
 
@@ -1004,7 +1035,7 @@ export async function hydrateCloudWorkspace(
     grupo: 'Personal',
     rol: 'Admin',
     prefs: ownVault?.profilePreferences,
-    existingLocal: localProfileMap.get(ownRow.id),
+    existingLocal: mergedExistingOwn,
     theme: ownVault?.settings?.theme ?? currentLocalDb.settings.theme,
     authProvider,
   });

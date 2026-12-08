@@ -15,10 +15,10 @@ import {
 } from 'lucide-react';
 import { useFinance } from '../context/FinanceContext';
 import { FamilyProfile } from '../types/finance';
+import { DeviceProfileEntry } from '../services/deviceProfiles';
 import {
   BiometricEnvironment,
   checkBiometricEnvironment,
-  authenticateBiometricForProfile,
   registerBiometricForProfile,
 } from '../services/biometrics';
 import { ProfileAvatar } from './ProfileAvatar';
@@ -34,7 +34,10 @@ export const LockScreen: React.FC = () => {
   const {
     rawDb,
     activeProfile,
+    deviceProfiles,
     unlockProfile,
+    unlockDeviceProfileWithPin,
+    unlockDeviceProfileWithBiometrics,
     registerAccount,
     updateProfile,
     notify,
@@ -52,14 +55,16 @@ export const LockScreen: React.FC = () => {
     return 'login';
   });
   const [selectedId, setSelectedId] = useState<string>(
-    activeProfile?.id ?? rawDb.profiles[0]?.id ?? ''
+    deviceProfiles[0]?.id ?? activeProfile?.id ?? rawDb.profiles[0]?.id ?? ''
   );
   const [pinInput, setPinInput] = useState('');
+  const [pinUnlockBusy, setPinUnlockBusy] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [biometricLoading, setBiometricLoading] = useState(false);
   const [bioEnv, setBioEnv] = useState<BiometricEnvironment | null>(null);
+  const [showOtherEmailForm, setShowOtherEmailForm] = useState(false);
 
-  // Supabase Email + PIN Login state (when supabaseConfigured && no active session)
+  // Supabase Email + PIN Login state (when using another email or no saved device profiles)
   const [loginEmail, setLoginEmail] = useState('');
   const [loginPin, setLoginPin] = useState('');
   const [loginBusy, setLoginBusy] = useState(false);
@@ -109,27 +114,64 @@ export const LockScreen: React.FC = () => {
 
   const hasCloudSessionUnlock = Boolean(supabaseConfigured && cloudSessionUserId);
 
-  const loginProfiles = useMemo(() => {
+  const loginProfiles: DeviceProfileEntry[] = useMemo(() => {
     if (hasCloudSessionUnlock && cloudSessionUserId) {
-      const own = rawDb.profiles.filter((p) => p.id === cloudSessionUserId);
-      if (own.length > 0) return own;
+      const ownSaved = deviceProfiles.filter((p) => p.id === cloudSessionUserId);
+      if (ownSaved.length > 0) return ownSaved;
+      const ownRaw = rawDb.profiles.filter((p) => p.id === cloudSessionUserId);
+      if (ownRaw.length > 0) {
+        return ownRaw.map((p) => ({
+          id: p.id,
+          nombre: p.nombre,
+          email: p.email,
+          linkCode: p.linkCode,
+          pin: p.pin,
+          authProvider: p.authProvider,
+          fotoPerfil: p.fotoPerfil,
+          temaColor: p.temaColor,
+          colorTag: p.colorTag,
+          biometricEnabled: p.biometricEnabled,
+          biometricCredentialId: p.biometricCredentialId,
+          lastUsedAt: p.createdAt,
+        }));
+      }
     }
-    return rawDb.profiles;
-  }, [hasCloudSessionUnlock, cloudSessionUserId, rawDb.profiles]);
+    if (deviceProfiles.length > 0) {
+      return deviceProfiles;
+    }
+    if (!supabaseConfigured && rawDb.profiles.length > 0) {
+      return rawDb.profiles
+        .filter((p) => p.rol !== 'Miembro')
+        .map((p) => ({
+          id: p.id,
+          nombre: p.nombre,
+          email: p.email,
+          linkCode: p.linkCode,
+          pin: p.pin,
+          authProvider: p.authProvider,
+          fotoPerfil: p.fotoPerfil,
+          temaColor: p.temaColor,
+          colorTag: p.colorTag,
+          biometricEnabled: p.biometricEnabled,
+          biometricCredentialId: p.biometricCredentialId,
+          lastUsedAt: p.createdAt,
+        }));
+    }
+    return [];
+  }, [hasCloudSessionUnlock, cloudSessionUserId, deviceProfiles, supabaseConfigured, rawDb.profiles]);
 
-  const selectedProfile: FamilyProfile | undefined = useMemo(
+  const selectedProfile: DeviceProfileEntry | undefined = useMemo(
     () => loginProfiles.find((p) => p.id === selectedId) ?? loginProfiles[0],
     [loginProfiles, selectedId]
   );
 
-  // Keyboard support for 4-digit PIN in login mode (when unlocked via local profiles or active Supabase session)
+  // Keyboard support for 4-digit PIN in login mode whenever saved device profiles exist
   useEffect(() => {
-    if (mode !== 'login') return;
-    if (supabaseConfigured && !cloudSessionUserId) return;
+    if (mode !== 'login' || loginProfiles.length === 0) return;
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
       if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) return;
-      if (!selectedProfile) return;
+      if (!selectedProfile || pinUnlockBusy || biometricLoading) return;
       if (e.key >= '0' && e.key <= '9') {
         e.preventDefault();
         handleDigit(e.key);
@@ -142,7 +184,7 @@ export const LockScreen: React.FC = () => {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedProfile, pinInput, mode, supabaseConfigured, cloudSessionUserId]);
+  }, [selectedProfile, pinInput, mode, loginProfiles.length, pinUnlockBusy, biometricLoading]);
 
   const handleSelectProfile = (id: string) => {
     setSelectedId(id);
@@ -151,37 +193,35 @@ export const LockScreen: React.FC = () => {
   };
 
   const handleDigit = (digit: string) => {
-    if (!selectedProfile) return;
+    if (!selectedProfile || pinUnlockBusy || biometricLoading) return;
     if (pinInput.length >= 4) return;
     const next = `${pinInput}${digit}`;
     setPinInput(next);
     setErrorMsg(null);
 
     if (next.length === 4) {
-      if (next === selectedProfile.pin) {
-        setTimeout(() => {
-          unlockProfile(selectedProfile.id);
-        }, 110);
-      } else {
-        setTimeout(() => {
-          setErrorMsg('PIN incorrecto. Intenta de nuevo.');
+      setPinUnlockBusy(true);
+      void (async () => {
+        const res = await unlockDeviceProfileWithPin(selectedProfile.id, next);
+        setPinUnlockBusy(false);
+        if (!res.ok) {
+          setErrorMsg(res.message || 'PIN incorrecto. Intenta de nuevo.');
           setPinInput('');
-        }, 160);
-      }
+        }
+      })();
     }
   };
 
-  const handleBiometricUnlock = async () => {
-    if (!selectedProfile) return;
+  const handleBiometricUnlock = async (targetProfile?: DeviceProfileEntry) => {
+    const target = targetProfile ?? selectedProfile;
+    if (!target || pinUnlockBusy || biometricLoading) return;
+    setSelectedId(target.id);
     setBiometricLoading(true);
     setErrorMsg(null);
-    const result = await authenticateBiometricForProfile(selectedProfile);
+    const result = await unlockDeviceProfileWithBiometrics(target.id);
     setBiometricLoading(false);
-    if (result.ok) {
-      unlockProfile(selectedProfile.id);
-      notify(`Sesión desbloqueada con biometría (${selectedProfile.nombre}).`, 'success');
-    } else {
-      setErrorMsg(result.message);
+    if (!result.ok) {
+      setErrorMsg(result.message || 'No se pudo verificar la biometría.');
     }
   };
 
@@ -465,9 +505,303 @@ export const LockScreen: React.FC = () => {
         </div>
 
         {/* ============================================================
-            MODE 1: INICIAR SESIÓN / ACCESO RÁPIDO (PIN + HUELLA)
+            MODE 1A: CUENTAS EN ESTE DISPOSITIVO (SIEMPRE ARRIBA SI HAY PERFILES GUARDADOS)
         ============================================================ */}
-        {mode === 'login' && supabaseConfigured && !cloudSessionUserId && (
+        {mode === 'login' && loginProfiles.length > 0 && (
+          <div className="mt-5 space-y-5">
+            <div className="grid grid-cols-1 gap-6 md:grid-cols-12">
+              {/* Left: Saved Device Accounts List */}
+              <div className="md:col-span-5 flex flex-col justify-between gap-4">
+                <div>
+                  <p className="mb-2.5 text-[11px] font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400">
+                    Cuentas en este dispositivo
+                  </p>
+                  <div className="space-y-2 max-h-[290px] overflow-y-auto pr-0.5">
+                    {loginProfiles.map((prof) => {
+                      const isSelected = prof.id === selectedProfile?.id;
+                      return (
+                        <div
+                          key={prof.id}
+                          className={`rounded-xl border p-2.5 transition-all ${
+                            isSelected
+                              ? 'kux-nav-active shadow-xs'
+                              : 'border-zinc-200 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-900/50 hover:bg-zinc-100 dark:hover:bg-zinc-800/80'
+                          }`}
+                        >
+                          <button
+                            type="button"
+                            onClick={() => handleSelectProfile(prof.id)}
+                            className="flex w-full items-center gap-3 text-left"
+                          >
+                            <ProfileAvatar profile={prof} size="md" />
+                            <div className="min-w-0 flex-1">
+                              <p className="truncate text-xs font-semibold text-zinc-900 dark:text-zinc-100">
+                                {prof.nombre}
+                              </p>
+                              <p className="truncate text-[11px] text-zinc-500 dark:text-zinc-400">
+                                {prof.email || 'Cuenta personal'}
+                              </p>
+                              {prof.linkCode && (
+                                <p className="mt-0.5 font-mono text-[10px] text-zinc-400 dark:text-zinc-500 tabular-nums">
+                                  {prof.linkCode}
+                                </p>
+                              )}
+                            </div>
+                            {isSelected && (
+                              <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full kux-btn-primary">
+                                <Check className="h-3 w-3" />
+                              </span>
+                            )}
+                          </button>
+
+                          <div className="mt-2.5 flex items-center gap-1.5 border-t border-zinc-200/70 dark:border-zinc-800/70 pt-2">
+                            <button
+                              type="button"
+                              disabled={biometricLoading || pinUnlockBusy}
+                              onClick={() => void handleBiometricUnlock(prof)}
+                              className="flex flex-1 min-h-[34px] items-center justify-center gap-1.5 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1.5 text-[11px] font-semibold text-emerald-700 dark:text-emerald-400 hover:bg-emerald-500/20 transition-colors disabled:opacity-60"
+                            >
+                              <Fingerprint className="h-3.5 w-3.5 shrink-0" />
+                              <span className="truncate">Usar Huella / Face ID</span>
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div className="border-t border-zinc-200/80 dark:border-zinc-800/80 pt-3">
+                  {hasCloudSessionUnlock ? (
+                    <button
+                      type="button"
+                      onClick={() => void signOutCloudSession()}
+                      className="flex w-full min-h-[40px] items-center justify-center gap-2 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-3 py-2 text-xs font-semibold text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30 transition-colors"
+                    >
+                      <LogOut className="h-3.5 w-3.5" />
+                      Cerrar sesión / Cambiar cuenta
+                    </button>
+                  ) : (
+                    <div className="space-y-2">
+                      <button
+                        type="button"
+                        disabled={googleAuthBusy}
+                        onClick={() => void handleStartGoogleAuth()}
+                        className="flex w-full min-h-[40px] items-center justify-center gap-2 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-3 py-2 text-xs font-semibold text-zinc-800 dark:text-zinc-100 hover:bg-zinc-50 dark:hover:bg-zinc-800 transition-colors disabled:opacity-60"
+                      >
+                        <span className="inline-flex h-4 w-4 items-center justify-center rounded-full bg-zinc-900 text-[10px] font-bold text-white dark:bg-white dark:text-zinc-900">
+                          G
+                        </span>
+                        {googleAuthBusy ? 'Conectando...' : 'Continuar con Google'}
+                      </button>
+                      {supabaseConfigured && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setShowOtherEmailForm((prev) => !prev);
+                            setErrorMsg(null);
+                          }}
+                          className="flex w-full min-h-[38px] items-center justify-center gap-1.5 rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900/60 px-3 py-2 text-xs font-semibold text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition-colors"
+                        >
+                          <Mail className="h-3.5 w-3.5" />
+                          {showOtherEmailForm ? 'Ocultar otro correo' : 'Usar otro correo y PIN'}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSignupError(null);
+                          setErrorMsg(null);
+                          setMode('signup_manual');
+                        }}
+                        className="flex w-full min-h-[38px] items-center justify-center gap-1.5 rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900/60 px-3 py-2 text-xs font-semibold text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition-colors"
+                      >
+                        <UserPlus className="h-3.5 w-3.5" />
+                        Crear cuenta nueva
+                      </button>
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {/* Right: PIN Keypad & Biometric Quick Unlock */}
+              <div className="md:col-span-7 md:border-l md:border-zinc-200/80 md:dark:border-zinc-800/80 md:pl-6">
+                {selectedProfile && (
+                  <div>
+                    <div className="flex items-center justify-between gap-2 mb-4">
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <ProfileAvatar profile={selectedProfile} size="sm" />
+                        <div className="min-w-0">
+                          <p className="truncate text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+                            Hola, {selectedProfile.nombre.split(' ')[0]}
+                          </p>
+                          <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                            {pinUnlockBusy
+                              ? 'Verificando PIN y sincronizando sesión...'
+                              : 'PIN rápido de 4 dígitos o Huella / Face ID'}
+                          </p>
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* PIN Indicator Dots */}
+                    <div className="flex items-center justify-center gap-3.5 py-2">
+                      {[0, 1, 2, 3].map((idx) => {
+                        const filled = idx < pinInput.length;
+                        return (
+                          <div
+                            key={idx}
+                            className={`h-3.5 w-3.5 rounded-full border transition-all ${
+                              filled
+                                ? 'scale-110 border-transparent'
+                                : 'border-zinc-300 dark:border-zinc-700 bg-transparent'
+                            }`}
+                            style={filled ? { backgroundColor: 'var(--kux-accent)' } : undefined}
+                          />
+                        );
+                      })}
+                    </div>
+
+                    {errorMsg && (
+                      <p className="mt-2 text-center text-xs font-medium text-rose-600 dark:text-rose-400">
+                        {errorMsg}
+                      </p>
+                    )}
+
+                    {/* Numeric Keypad */}
+                    <div className="mx-auto mt-4 grid max-w-[260px] grid-cols-3 gap-2">
+                      {['1', '2', '3', '4', '5', '6', '7', '8', '9'].map((digit) => (
+                        <button
+                          key={digit}
+                          type="button"
+                          disabled={pinUnlockBusy || biometricLoading}
+                          onClick={() => handleDigit(digit)}
+                          className="flex h-12 items-center justify-center rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900/70 font-mono text-base font-semibold text-zinc-900 dark:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-800 active:scale-95 transition-all disabled:opacity-50"
+                        >
+                          {digit}
+                        </button>
+                      ))}
+                      <button
+                        type="button"
+                        disabled={pinUnlockBusy || biometricLoading}
+                        onClick={() => {
+                          setPinInput('');
+                          setErrorMsg(null);
+                        }}
+                        className="flex h-12 items-center justify-center rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50/50 dark:bg-zinc-900/40 text-xs font-medium text-zinc-500 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-50"
+                      >
+                        Limpiar
+                      </button>
+                      <button
+                        type="button"
+                        disabled={pinUnlockBusy || biometricLoading}
+                        onClick={() => handleDigit('0')}
+                        className="flex h-12 items-center justify-center rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900/70 font-mono text-base font-semibold text-zinc-900 dark:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-800 active:scale-95 transition-all disabled:opacity-50"
+                      >
+                        0
+                      </button>
+                      <button
+                        type="button"
+                        disabled={pinUnlockBusy || biometricLoading}
+                        aria-label="Borrar último dígito"
+                        onClick={() => {
+                          setPinInput((prev) => prev.slice(0, -1));
+                          setErrorMsg(null);
+                        }}
+                        className="flex h-12 items-center justify-center rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50/50 dark:bg-zinc-900/40 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-50"
+                      >
+                        <Delete className="h-4 w-4" />
+                      </button>
+                    </div>
+
+                    {/* WebAuthn Biometric Button */}
+                    <div className="mx-auto mt-4 max-w-[260px]">
+                      <button
+                        type="button"
+                        disabled={biometricLoading || pinUnlockBusy}
+                        onClick={() => void handleBiometricUnlock(selectedProfile)}
+                        className="flex w-full min-h-[42px] items-center justify-center gap-2 rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900 px-3 py-2 text-xs font-semibold text-zinc-800 dark:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition-colors disabled:opacity-60"
+                      >
+                        <Fingerprint className="h-4 w-4 kux-accent-text shrink-0" />
+                        <span>
+                          {biometricLoading
+                            ? 'Verificando sensor...'
+                            : selectedProfile.biometricEnabled
+                              ? 'Desbloquear con Huella / Face ID'
+                              : 'Usar Huella / Face ID'}
+                        </span>
+                      </button>
+                      {bioEnv && !bioEnv.canUseWebAuthn && (
+                        <p className="mt-1.5 text-center text-[10px] leading-snug text-zinc-500 dark:text-zinc-400">
+                          Biometría activa en HTTPS fuera de vista embebida; el PIN funciona siempre.
+                        </p>
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* Optional Secondary Email + PIN Form for Switching to Another Cloud Account */}
+            {supabaseConfigured && !hasCloudSessionUnlock && showOtherEmailForm && (
+              <form
+                onSubmit={handleCloudEmailLoginSubmit}
+                className="space-y-4 border-t border-zinc-200/80 dark:border-zinc-800/80 pt-4"
+              >
+                <p className="text-xs font-semibold text-zinc-900 dark:text-zinc-100">
+                  Iniciar sesión con otro correo y PIN
+                </p>
+                <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
+                  <div>
+                    <label className="mb-1 flex items-center gap-1.5 text-xs font-medium text-zinc-700 dark:text-zinc-300">
+                      <Mail className="h-3.5 w-3.5 text-zinc-400" />
+                      Correo electrónico *
+                    </label>
+                    <input
+                      type="email"
+                      required
+                      value={loginEmail}
+                      onChange={(e) => setLoginEmail(e.target.value)}
+                      placeholder="nombre@correo.com"
+                      className="w-full rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900 px-3 py-2 text-sm text-zinc-900 dark:text-zinc-100 focus:outline-none focus:border-zinc-400 dark:focus:border-zinc-600"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 flex items-center gap-1.5 text-xs font-medium text-zinc-700 dark:text-zinc-300">
+                      <KeyRound className="h-3.5 w-3.5 text-zinc-400" />
+                      PIN de 4 dígitos *
+                    </label>
+                    <input
+                      type="password"
+                      inputMode="numeric"
+                      maxLength={4}
+                      required
+                      value={loginPin}
+                      onChange={(e) => setLoginPin(e.target.value.replace(/\D/g, '').slice(0, 4))}
+                      placeholder="••••"
+                      className="w-full rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900 px-3 py-2 font-mono text-sm tracking-widest text-zinc-900 dark:text-zinc-100 focus:outline-none focus:border-zinc-400 dark:focus:border-zinc-600"
+                    />
+                  </div>
+                </div>
+                <div className="flex justify-end">
+                  <button
+                    type="submit"
+                    disabled={loginBusy}
+                    className="inline-flex min-h-[40px] items-center justify-center gap-2 rounded-xl kux-btn-primary px-5 py-2 text-xs font-semibold shadow-sm disabled:opacity-60"
+                  >
+                    <Lock className="h-4 w-4" />
+                    {loginBusy ? 'Iniciando sesión...' : 'Entrar con este correo'}
+                  </button>
+                </div>
+              </form>
+            )}
+          </div>
+        )}
+
+        {/* ============================================================
+            MODE 1B: INICIAR SESIÓN SIN CUENTAS GUARDADAS EN ESTE DISPOSITIVO
+        ============================================================ */}
+        {mode === 'login' && loginProfiles.length === 0 && supabaseConfigured && !cloudSessionUserId && (
           <div className="mt-5 space-y-5">
             <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-900/50 p-4 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
               <div>
@@ -563,7 +897,7 @@ export const LockScreen: React.FC = () => {
           </div>
         )}
 
-        {mode === 'login' && (!supabaseConfigured || hasCloudSessionUnlock) && loginProfiles.length === 0 && (
+        {mode === 'login' && loginProfiles.length === 0 && (!supabaseConfigured || hasCloudSessionUnlock) && (
           <div className="mt-5 space-y-5">
             <form onSubmit={handleQuickNamePinLogin} className="space-y-4">
               <div>
@@ -668,206 +1002,6 @@ export const LockScreen: React.FC = () => {
                 <UserPlus className="h-3.5 w-3.5" />
                 Crear cuenta
               </button>
-            </div>
-          </div>
-        )}
-
-        {mode === 'login' && (!supabaseConfigured || hasCloudSessionUnlock) && loginProfiles.length > 0 && (
-          <div className="mt-5 grid grid-cols-1 gap-6 md:grid-cols-12">
-            {/* Left: Accounts List */}
-            <div className="md:col-span-5 flex flex-col justify-between gap-4">
-              <div>
-                <p className="mb-2.5 text-[11px] font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400">
-                  {hasCloudSessionUnlock ? 'Sesión activa en la nube' : 'Cuentas en este dispositivo'}
-                </p>
-                <div className="space-y-2 max-h-[290px] overflow-y-auto pr-0.5">
-                  {loginProfiles.map((prof) => {
-                    const isSelected = prof.id === selectedProfile?.id;
-                    return (
-                      <button
-                        key={prof.id}
-                        type="button"
-                        onClick={() => handleSelectProfile(prof.id)}
-                        className={`flex w-full items-center gap-3 rounded-xl border p-2.5 text-left transition-all ${
-                          isSelected
-                            ? 'kux-nav-active shadow-xs'
-                            : 'border-zinc-200 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-900/50 hover:bg-zinc-100 dark:hover:bg-zinc-800/80'
-                        }`}
-                      >
-                        <ProfileAvatar profile={prof} size="md" />
-                        <div className="min-w-0 flex-1">
-                          <p className="truncate text-xs font-semibold text-zinc-900 dark:text-zinc-100">
-                            {prof.nombre}
-                          </p>
-                          <p className="truncate text-[11px] text-zinc-500 dark:text-zinc-400">
-                            {prof.email || 'Cuenta personal'}
-                          </p>
-                          {prof.linkCode && (
-                            <p className="mt-0.5 font-mono text-[10px] text-zinc-400 dark:text-zinc-500 tabular-nums">
-                              {prof.linkCode}
-                            </p>
-                          )}
-                        </div>
-                        {isSelected && (
-                          <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full kux-btn-primary">
-                            <Check className="h-3 w-3" />
-                          </span>
-                        )}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-
-              <div className="border-t border-zinc-200/80 dark:border-zinc-800/80 pt-3">
-                {hasCloudSessionUnlock ? (
-                  <button
-                    type="button"
-                    onClick={() => void signOutCloudSession()}
-                    className="flex w-full min-h-[40px] items-center justify-center gap-2 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-3 py-2 text-xs font-semibold text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30 transition-colors"
-                  >
-                    <LogOut className="h-3.5 w-3.5" />
-                    Cerrar sesión / Cambiar cuenta
-                  </button>
-                ) : (
-                  <div className="space-y-2">
-                    <button
-                      type="button"
-                      disabled={googleAuthBusy}
-                      onClick={() => void handleStartGoogleAuth()}
-                      className="flex w-full min-h-[40px] items-center justify-center gap-2 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-3 py-2 text-xs font-semibold text-zinc-800 dark:text-zinc-100 hover:bg-zinc-50 dark:hover:bg-zinc-800 transition-colors disabled:opacity-60"
-                    >
-                      <span className="inline-flex h-4 w-4 items-center justify-center rounded-full bg-zinc-900 text-[10px] font-bold text-white dark:bg-white dark:text-zinc-900">
-                        G
-                      </span>
-                      {googleAuthBusy ? 'Conectando...' : 'Continuar con Google'}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setSignupError(null);
-                        setErrorMsg(null);
-                        setMode('signup_manual');
-                      }}
-                      className="flex w-full min-h-[38px] items-center justify-center gap-1.5 rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900/60 px-3 py-2 text-xs font-semibold text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition-colors"
-                    >
-                      <UserPlus className="h-3.5 w-3.5" />
-                      Crear cuenta nueva
-                    </button>
-                  </div>
-                )}
-              </div>
-            </div>
-
-            {/* Right: PIN Keypad & Biometric Quick Unlock */}
-            <div className="md:col-span-7 md:border-l md:border-zinc-200/80 md:dark:border-zinc-800/80 md:pl-6">
-              {selectedProfile && (
-                <div>
-                  <div className="flex items-center justify-between gap-2 mb-4">
-                    <div className="flex items-center gap-2.5 min-w-0">
-                      <ProfileAvatar profile={selectedProfile} size="sm" />
-                      <div className="min-w-0">
-                        <p className="truncate text-sm font-semibold text-zinc-900 dark:text-zinc-100">
-                          Hola, {selectedProfile.nombre.split(' ')[0]}
-                        </p>
-                        <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
-                          Desbloqueo rápido con PIN de 4 dígitos o biometría
-                        </p>
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* PIN Indicator Dots */}
-                  <div className="flex items-center justify-center gap-3.5 py-2">
-                    {[0, 1, 2, 3].map((idx) => {
-                      const filled = idx < pinInput.length;
-                      return (
-                        <div
-                          key={idx}
-                          className={`h-3.5 w-3.5 rounded-full border transition-all ${
-                            filled
-                              ? 'scale-110 border-transparent'
-                              : 'border-zinc-300 dark:border-zinc-700 bg-transparent'
-                          }`}
-                          style={filled ? { backgroundColor: 'var(--kux-accent)' } : undefined}
-                        />
-                      );
-                    })}
-                  </div>
-
-                  {errorMsg && (
-                    <p className="mt-2 text-center text-xs font-medium text-rose-600 dark:text-rose-400">
-                      {errorMsg}
-                    </p>
-                  )}
-
-                  {/* Numeric Keypad */}
-                  <div className="mx-auto mt-4 grid max-w-[260px] grid-cols-3 gap-2">
-                    {['1', '2', '3', '4', '5', '6', '7', '8', '9'].map((digit) => (
-                      <button
-                        key={digit}
-                        type="button"
-                        onClick={() => handleDigit(digit)}
-                        className="flex h-12 items-center justify-center rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900/70 font-mono text-base font-semibold text-zinc-900 dark:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-800 active:scale-95 transition-all"
-                      >
-                        {digit}
-                      </button>
-                    ))}
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setPinInput('');
-                        setErrorMsg(null);
-                      }}
-                      className="flex h-12 items-center justify-center rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50/50 dark:bg-zinc-900/40 text-xs font-medium text-zinc-500 hover:bg-zinc-100 dark:hover:bg-zinc-800"
-                    >
-                      Limpiar
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleDigit('0')}
-                      className="flex h-12 items-center justify-center rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900/70 font-mono text-base font-semibold text-zinc-900 dark:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-800 active:scale-95 transition-all"
-                    >
-                      0
-                    </button>
-                    <button
-                      type="button"
-                      aria-label="Borrar último dígito"
-                      onClick={() => {
-                        setPinInput((prev) => prev.slice(0, -1));
-                        setErrorMsg(null);
-                      }}
-                      className="flex h-12 items-center justify-center rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50/50 dark:bg-zinc-900/40 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800"
-                    >
-                      <Delete className="h-4 w-4" />
-                    </button>
-                  </div>
-
-                  {/* WebAuthn Biometric Button */}
-                  <div className="mx-auto mt-4 max-w-[260px]">
-                    <button
-                      type="button"
-                      disabled={biometricLoading}
-                      onClick={handleBiometricUnlock}
-                      className="flex w-full min-h-[42px] items-center justify-center gap-2 rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900 px-3 py-2 text-xs font-semibold text-zinc-800 dark:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition-colors disabled:opacity-60"
-                    >
-                      <Fingerprint className="h-4 w-4 kux-accent-text shrink-0" />
-                      <span>
-                        {biometricLoading
-                          ? 'Verificando sensor...'
-                          : selectedProfile.biometricEnabled
-                            ? 'Desbloquear con Huella / Face ID'
-                            : 'Usar Huella / Face ID'}
-                      </span>
-                    </button>
-                    {bioEnv && !bioEnv.canUseWebAuthn && (
-                      <p className="mt-1.5 text-center text-[10px] leading-snug text-zinc-500 dark:text-zinc-400">
-                        Biometría activa en HTTPS fuera de vista embebida; el PIN funciona siempre.
-                      </p>
-                    )}
-                  </div>
-                </div>
-              )}
             </div>
           </div>
         )}

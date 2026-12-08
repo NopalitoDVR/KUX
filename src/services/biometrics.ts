@@ -203,7 +203,7 @@ export async function registerBiometricForProfile(
 }
 
 export async function authenticateBiometricForProfile(
-  profile: FamilyProfile
+  profile: Pick<FamilyProfile, 'biometricEnabled' | 'biometricCredentialId'>
 ): Promise<BiometricResult> {
   if (!profile.biometricEnabled || !profile.biometricCredentialId) {
     return {
