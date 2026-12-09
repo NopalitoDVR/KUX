@@ -6,16 +6,25 @@ import {
   Trash2,
   CheckCircle2,
   Clock,
+  Banknote,
+  PawPrint,
 } from 'lucide-react';
 import { Transaction, TransactionType } from '../types/finance';
 import { useFinance } from '../context/FinanceContext';
 import { getEffectiveExpenseChargeMXN } from '../engine/accounting';
 import { classifyTransactionForView } from '../engine/analytics';
-import { formatCurrency, formatDateES, formatMXN, MONTHS_FULL_ES } from '../utils/format';
+import {
+  formatCurrency,
+  formatDateES,
+  formatMXN,
+  isPetsCategory,
+  MONTHS_FULL_ES,
+  round2,
+} from '../utils/format';
 import { OwnerTag } from '../components/ProfileAvatar';
 
 interface TransactionsPageProps {
-  onNewTransaction: (defaultType?: TransactionType) => void;
+  onNewTransaction: (defaultType?: TransactionType, defaultCategoryId?: string) => void;
   onEditTransaction: (tx: Transaction) => void;
   onDeleteTransaction: (tx: Transaction) => void;
 }
@@ -25,14 +34,16 @@ const TYPE_LABELS: Record<TransactionType, string> = {
   expense: 'Gasto',
   transfer: 'Transferencia',
   card_payment: 'Pago tarjeta',
+  cash_withdrawal: 'Disposición efectivo',
   investment: 'Inversión',
-  withdrawal: 'Retiro',
+  withdrawal: 'Retiro inv.',
   adjustment: 'Ajuste',
 };
 
 const PROMO_SHORT: Record<string, string> = {
   msi: 'MSI',
   deferred_interest: 'Diferido c/int.',
+  deferred_fee: 'Diferido c/com.',
   cashback: 'Cashback',
   bank_bonus: 'Bonificación',
   points: 'Puntos',
@@ -141,6 +152,34 @@ export const TransactionsPage: React.FC<TransactionsPageProps> = ({
     };
   }, [filtered, visibleOwnerIds]);
 
+  const petsStats = useMemo(() => {
+    const petsCat = db.categories.find((c) => isPetsCategory(c, c.id));
+    let periodMXN = 0;
+    let totalMXN = 0;
+    let periodCount = 0;
+    let totalCount = 0;
+    for (const tx of db.transactions) {
+      if (tx.status !== 'confirmed') continue;
+      if (classifyTransactionForView(tx, visibleOwnerIds) !== 'expense') continue;
+      const cat = categoryMap.get(tx.categoryId);
+      if (!isPetsCategory(cat, tx.categoryId)) continue;
+      const charge = getEffectiveExpenseChargeMXN(tx);
+      totalMXN = round2(totalMXN + charge);
+      totalCount += 1;
+      if (tx.date.startsWith(activeDatePrefix)) {
+        periodMXN = round2(periodMXN + charge);
+        periodCount += 1;
+      }
+    }
+    return {
+      categoryId: petsCat?.id ?? 'cat-pets',
+      periodMXN,
+      totalMXN,
+      periodCount,
+      totalCount,
+    };
+  }, [db.categories, db.transactions, visibleOwnerIds, categoryMap, activeDatePrefix]);
+
   return (
     <div className="space-y-5">
       {/* Totals Strip */}
@@ -188,6 +227,49 @@ export const TransactionsPage: React.FC<TransactionsPageProps> = ({
               {formatMXN(summary.cardPayments, true)}
             </div>
           )}
+        </div>
+      </div>
+
+      {/* Quick Actions & Mascotas Indicator Strip */}
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#121215] px-4 py-3">
+        <div className="flex flex-wrap items-center gap-3 text-xs">
+          <button
+            type="button"
+            onClick={() =>
+              setCategoryFilter(categoryFilter === petsStats.categoryId ? 'all' : petsStats.categoryId)
+            }
+            className={`inline-flex items-center gap-2 rounded-lg border px-3 py-1.5 font-medium transition-colors ${
+              categoryFilter === petsStats.categoryId
+                ? 'border-lime-500/60 bg-lime-500/15 text-lime-700 dark:text-lime-300'
+                : 'border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-[#09090B] text-zinc-700 dark:text-zinc-300 hover:border-lime-500/40'
+            }`}
+          >
+            <PawPrint className="h-3.5 w-3.5 text-lime-600 dark:text-lime-400" />
+            <span>Mascotas ({activePeriodLabel}):</span>
+            <strong className="font-mono tabular-nums text-zinc-900 dark:text-zinc-100">
+              {formatMXN(petsStats.periodMXN)}
+            </strong>
+            <span className="text-zinc-500 hidden sm:inline font-mono tabular-nums">
+              · Acum. {formatMXN(petsStats.totalMXN, true)}
+            </span>
+          </button>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => onNewTransaction('expense', petsStats.categoryId)}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-lime-500/40 bg-lime-500/10 px-3 py-1.5 text-xs font-medium text-lime-700 dark:text-lime-300 hover:bg-lime-500/20 whitespace-nowrap"
+          >
+            <PawPrint className="h-3.5 w-3.5" /> + Gasto Mascotas
+          </button>
+          <button
+            type="button"
+            onClick={() => onNewTransaction('cash_withdrawal')}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-[#09090B] px-3 py-1.5 text-xs font-medium text-zinc-800 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 whitespace-nowrap"
+          >
+            <Banknote className="h-3.5 w-3.5 text-emerald-500" /> Disposición de efectivo
+          </button>
         </div>
       </div>
 
@@ -250,10 +332,11 @@ export const TransactionsPage: React.FC<TransactionsPageProps> = ({
                 { id: 'all', label: 'Todos' },
                 { id: 'expense', label: 'Gastos' },
                 { id: 'income', label: 'Ingresos' },
+                { id: 'cash_withdrawal', label: 'Disposición efectivo' },
                 { id: 'card_payment', label: 'Pagos tarjeta' },
                 { id: 'transfer', label: 'Transferencias' },
                 { id: 'investment', label: 'Inversiones' },
-                { id: 'withdrawal', label: 'Retiros' },
+                { id: 'withdrawal', label: 'Retiros inv.' },
                 { id: 'adjustment', label: 'Ajustes' },
               ] as const
             ).map((tab) => (
@@ -357,6 +440,9 @@ export const TransactionsPage: React.FC<TransactionsPageProps> = ({
 
                     <td className="px-4 py-3 max-w-xs">
                       <div className="flex items-center gap-2">
+                        {isPetsCategory(cat, tx.categoryId) && (
+                          <PawPrint className="h-3.5 w-3.5 shrink-0 text-lime-600 dark:text-lime-400" />
+                        )}
                         <span className="font-medium text-zinc-900 dark:text-zinc-100 truncate">
                           {tx.description}
                         </span>
@@ -371,6 +457,15 @@ export const TransactionsPage: React.FC<TransactionsPageProps> = ({
                               : ''}
                           </span>
                         )}
+                        {tx.type === 'cash_withdrawal' &&
+                          tx.cashWithdrawalFee &&
+                          tx.cashWithdrawalFee.totalFeeMXN > 0 && (
+                            <span className="font-mono text-[11px] text-amber-600 dark:text-amber-400">
+                              Com. {formatMXN(tx.cashWithdrawalFee.feeBaseMXN)} + IVA{' '}
+                              {formatMXN(tx.cashWithdrawalFee.ivaMXN)} · Cargo TDC{' '}
+                              {formatMXN(tx.cashWithdrawalFee.totalCardChargeMXN)}
+                            </span>
+                          )}
                         <span className="truncate">
                           {[
                             tx.merchant,
@@ -387,14 +482,18 @@ export const TransactionsPage: React.FC<TransactionsPageProps> = ({
 
                     <td className="px-4 py-3 text-xs text-zinc-700 dark:text-zinc-300 whitespace-nowrap">
                       {srcAcc?.name ?? 'Cuenta eliminada'}
-                      {dstAcc ? ` → ${dstAcc.name}` : ''}
+                      {dstAcc
+                        ? ` → ${dstAcc.name}`
+                        : tx.type === 'cash_withdrawal'
+                          ? ' → Efectivo'
+                          : ''}
                     </td>
 
                     <td className="px-4 py-3 text-xs text-zinc-600 dark:text-zinc-400 whitespace-nowrap">
                       <span>
                         {tx.esTransferenciaInterna ? 'Transferencia interna' : TYPE_LABELS[tx.type]}
                       </span>
-                      {cat && !tx.esTransferenciaInterna && (
+                      {cat && !tx.esTransferenciaInterna && tx.type !== 'cash_withdrawal' && (
                         <>
                           <span aria-hidden="true"> · </span>
                           <span>{cat.name}</span>

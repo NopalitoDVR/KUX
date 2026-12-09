@@ -4,9 +4,14 @@ import {
   FinanceDatabase,
   InvestmentAccount,
 } from '../types/finance';
-import { computeAccountBalanceMXN, computeInvestmentBreakdown } from './accounting';
+import {
+  computeAccountBalanceMXN,
+  computeInvestmentBreakdown,
+  getEffectiveExpenseChargeMXN,
+} from './accounting';
 import { DashboardMetrics } from './analytics';
 import { resolveOccurrencesInRange } from './automations';
+import { getCreditCardAnnualFeeForMonth } from './installments';
 import {
   formatISOParts,
   getDaysInMonth,
@@ -134,35 +139,40 @@ export function getMonthlyExpenses(
   );
 
   const totalConfirmedExpensesMXN = round2(
-    confirmedMonthExpenses.reduce((s, t) => s + t.amountMXN, 0)
+    confirmedMonthExpenses.reduce((s, t) => s + getEffectiveExpenseChargeMXN(t), 0)
   );
   const totalPendingExpensesMXN = round2(
-    pendingMonthExpenses.reduce((s, t) => s + t.amountMXN, 0)
+    pendingMonthExpenses.reduce((s, t) => s + getEffectiveExpenseChargeMXN(t), 0)
   );
   const previousMonthExpensesMXN = round2(
-    prevMonthExpenses.reduce((s, t) => s + t.amountMXN, 0)
+    prevMonthExpenses.reduce((s, t) => s + getEffectiveExpenseChargeMXN(t), 0)
   );
   const totalIncomeMXN = round2(confirmedMonthIncome.reduce((s, t) => s + t.amountMXN, 0));
   const excludedCardPaymentsMXN = round2(cardPaymentsMonth.reduce((s, t) => s + t.amountMXN, 0));
 
   let essentialMXN = 0;
   let nonEssentialMXN = 0;
-  const byCategory = new Map<string, { name: string; isEssential: boolean; amountMXN: number; count: number }>();
+  const byCategory = new Map<
+    string,
+    { categoryId: string; name: string; isEssential: boolean; amountMXN: number; count: number }
+  >();
 
   for (const tx of confirmedMonthExpenses) {
+    const charge = getEffectiveExpenseChargeMXN(tx);
     const cat = categoryMap.get(tx.categoryId);
     const isEss = Boolean(cat?.isEssential);
-    if (isEss) essentialMXN += tx.amountMXN;
-    else nonEssentialMXN += tx.amountMXN;
+    if (isEss) essentialMXN += charge;
+    else nonEssentialMXN += charge;
 
     const key = tx.categoryId;
     const prev = byCategory.get(key) ?? {
+      categoryId: key,
       name: cat?.name ?? 'Sin categoría',
       isEssential: isEss,
       amountMXN: 0,
       count: 0,
     };
-    prev.amountMXN = round2(prev.amountMXN + tx.amountMXN);
+    prev.amountMXN = round2(prev.amountMXN + charge);
     prev.count += 1;
     byCategory.set(key, prev);
   }
@@ -175,8 +185,28 @@ export function getMonthlyExpenses(
         totalConfirmedExpensesMXN > 0 ? round2((c.amountMXN / totalConfirmedExpensesMXN) * 100) : 0,
     }));
 
+  // Dedicated Mascotas summary (month + historical accumulated)
+  const petsCategoryIds = new Set(
+    db.categories
+      .filter((c) => c.id === 'cat-pets' || c.name.toLowerCase().includes('mascota'))
+      .map((c) => c.id)
+  );
+  const petsMonthTxs = confirmedMonthExpenses.filter((tx) => petsCategoryIds.has(tx.categoryId));
+  const petsAllTimeTxs = db.transactions.filter(
+    (tx) =>
+      tx.status === 'confirmed' &&
+      tx.type === 'expense' &&
+      petsCategoryIds.has(tx.categoryId)
+  );
+  const petsMonthMXN = round2(
+    petsMonthTxs.reduce((s, tx) => s + getEffectiveExpenseChargeMXN(tx), 0)
+  );
+  const petsAllTimeMXN = round2(
+    petsAllTimeTxs.reduce((s, tx) => s + getEffectiveExpenseChargeMXN(tx), 0)
+  );
+
   const topExpenses = [...confirmedMonthExpenses]
-    .sort((a, b) => b.amountMXN - a.amountMXN)
+    .sort((a, b) => getEffectiveExpenseChargeMXN(b) - getEffectiveExpenseChargeMXN(a))
     .slice(0, 6)
     .map((tx) => ({
       date: tx.date,
@@ -184,7 +214,7 @@ export function getMonthlyExpenses(
       merchant: tx.merchant,
       account: accountMap.get(tx.accountId) ?? tx.accountId,
       category: categoryMap.get(tx.categoryId)?.name ?? 'Sin categoría',
-      amountMXN: tx.amountMXN,
+      amountMXN: getEffectiveExpenseChargeMXN(tx),
     }));
 
   const deltaVsPrevMXN = round2(totalConfirmedExpensesMXN - previousMonthExpensesMXN);
@@ -209,6 +239,12 @@ export function getMonthlyExpenses(
       variacionMXN: deltaVsPrevMXN,
       variacionPct: deltaVsPrevPct,
     },
+    resumenMascotas: {
+      gastoMesMXN: petsMonthMXN,
+      movimientosMes: petsMonthTxs.length,
+      gastoAcumuladoTotalMXN: petsAllTimeMXN,
+      movimientosTotales: petsAllTimeTxs.length,
+    },
     pagosTarjetaExcluidosDeGastoMXN: excludedCardPaymentsMXN,
     desglosePorCategoria: categories,
     mayoresGastos: topExpenses,
@@ -227,6 +263,8 @@ export function getDebtSummary(
   db: FinanceDatabase,
   metrics: DashboardMetrics
 ): Record<string, unknown> {
+  const accountMap = new Map(db.accounts.map((a) => [a.id, a.name]));
+
   const cards = metrics.creditCardSummaries.map((cs) => ({
     tarjeta: cs.card.name,
     banco: cs.card.bank,
@@ -247,15 +285,27 @@ export function getDebtSummary(
     proximoCorte: cs.nextCutoffDate,
     proximaFechaLimitePago: cs.nextPaymentDueDate,
     diasParaFechaLimite: cs.daysToPaymentDue,
+    anualidadActivaMXN: cs.activeAnnualFeeMXN,
+    anualidadDetalle: cs.activeAnnualFee?.cycleSummaryLabel ?? null,
   }));
 
   const activePlans = db.installmentPlans
     .map((plan) => {
       const pendingEntries = plan.entries.filter((e) => e.status === 'pending');
       const remainingMXN = round2(pendingEntries.reduce((s, e) => s + e.amountMXN, 0));
+      const modalidad =
+        plan.kind === 'msi'
+          ? 'MSI'
+          : plan.kind === 'deferred_fee'
+            ? 'Diferido con comisión + IVA'
+            : plan.kind === 'one_time_deferred'
+              ? 'Pagar hasta…'
+              : 'Diferido con intereses';
       return {
         descripcion: plan.description,
-        modalidad: plan.kind === 'msi' ? 'MSI' : 'Diferido con intereses',
+        tarjeta: accountMap.get(plan.accountId) ?? plan.accountId,
+        modalidad,
+        etiquetaPagarHasta: plan.payUntilLabel ?? null,
         mensualidadMXN: plan.monthlyPaymentMXN,
         cuotasPendientes: pendingEntries.length,
         totalCuotas: plan.totalMonths,
@@ -404,6 +454,7 @@ export function getNextMonthCommitments(
     descripcion: string;
     tarjeta: string;
     cuota: string;
+    promocion: string | null;
     montoMXN: number;
   }> = [];
 
@@ -415,6 +466,7 @@ export function getNextMonthCommitments(
           descripcion: plan.description,
           tarjeta: accountMap.get(plan.accountId) ?? plan.accountId,
           cuota: `${entry.installmentNumber}/${plan.totalMonths}`,
+          promocion: plan.payUntilLabel ?? null,
           montoMXN: entry.amountMXN,
         });
       }
@@ -422,11 +474,32 @@ export function getNextMonthCommitments(
   }
   msiItems.sort((a, b) => a.fecha.localeCompare(b.fecha));
 
+  // 2b. Non-exempt credit card annual fees (with IVA) falling in target month
+  const annualFeeItems: Array<{
+    tarjeta: string;
+    diaCobro: number;
+    montoConIvaMXN: number;
+    corteYPago: string;
+  }> = [];
+  for (const acc of db.accounts) {
+    if (acc.type !== 'credit' || acc.status !== 'active') continue;
+    const fee = getCreditCardAnnualFeeForMonth(acc, targetMonth, targetYear);
+    if (fee && fee.status !== 'exempt') {
+      annualFeeItems.push({
+        tarjeta: acc.name,
+        diaCobro: fee.day,
+        montoConIvaMXN: fee.totalMXN,
+        corteYPago: fee.cycleSummaryLabel,
+      });
+    }
+  }
+
   const totalAutoIncomeMXN = round2(autoIncomes.reduce((s, o) => s + o.amountMXN, 0));
   const totalAutoExpensesMXN = round2(autoExpenses.reduce((s, o) => s + o.amountMXN, 0));
   const totalAutoCardPaymentsMXN = round2(autoCardPayments.reduce((s, o) => s + o.amountMXN, 0));
   const totalAutoInvestmentsMXN = round2(autoInvestments.reduce((s, o) => s + o.amountMXN, 0));
   const totalMsiDueMXN = round2(msiItems.reduce((s, i) => s + i.montoMXN, 0));
+  const totalAnnualFeesMXN = round2(annualFeeItems.reduce((s, i) => s + i.montoConIvaMXN, 0));
 
   // Revolving card payments due (if month is next month, show current PNGI total across cards as reference)
   const totalCurrentPngiMXN = round2(
@@ -439,7 +512,11 @@ export function getNextMonthCommitments(
   // Avoid double counting MSI inside scheduled card payments vs standalone MSI list
   const additionalCardPayAboveMsiMXN = Math.max(0, round2(totalAutoCardPaymentsMXN - totalMsiDueMXN));
   const totalScheduledOutflowsMXN = round2(
-    totalAutoExpensesMXN + totalMsiDueMXN + additionalCardPayAboveMsiMXN + totalAutoInvestmentsMXN
+    totalAutoExpensesMXN +
+      totalMsiDueMXN +
+      totalAnnualFeesMXN +
+      additionalCardPayAboveMsiMXN +
+      totalAutoInvestmentsMXN
   );
 
   // Investment maturities in target month
@@ -464,6 +541,7 @@ export function getNextMonthCommitments(
       ingresosProgramadosMXN: totalAutoIncomeMXN,
       gastosFijosProgramadosMXN: totalAutoExpensesMXN,
       mensualidadesMsiExigiblesMXN: totalMsiDueMXN,
+      anualidadesTarjetaConIvaMXN: totalAnnualFeesMXN,
       pagosTarjetaProgramadosMXN: totalAutoCardPaymentsMXN,
       aportacionesInversionProgramadasMXN: totalAutoInvestmentsMXN,
       transferenciasInternasProgramadasMXN: round2(autoTransfers.reduce((s, o) => s + o.amountMXN, 0)),
@@ -481,6 +559,7 @@ export function getNextMonthCommitments(
       estado: o.status,
     })),
     detalleMensualidadesMSI: msiItems,
+    detalleAnualidadesTarjeta: annualFeeItems,
     detallePagosTarjetaProgramados: autoCardPayments.map((o) => ({
       fechaEfectiva: o.effectiveDate,
       concepto: o.rule.name,
@@ -496,7 +575,7 @@ export function getNextMonthCommitments(
     })),
     vencimientosInversionMes: maturities,
     supuestos: [
-      'Incluye ocurrencias activas de automatizaciones con ajuste de días hábiles de México (no omitidas) y cuotas MSI pendientes con vencimiento en ese mes.',
+      'Incluye ocurrencias activas de automatizaciones con ajuste de días hábiles de México (no omitidas), cuotas MSI/promociones pendientes y anualidades con IVA no exentas del mes.',
       'Para no duplicar, el total consolidado de compromisos suma el excedente de pagos de tarjeta programados sobre las mensualidades MSI del mes.',
       'Se incluye la referencia del PNGI actual total de tarjetas de crédito si se liquida el saldo revolvente al corte.',
     ],
@@ -548,9 +627,12 @@ export function getNetWorth(
 
   return {
     patrimonioNetoMXN: metrics.netWorthMXN,
-    activosTotalesMXN: round2(metrics.availableDebitMXN + metrics.totalInvestedMXN),
+    activosTotalesMXN: round2(
+      metrics.availableDebitMXN + metrics.totalInvestedMXN + metrics.totalPhysicalAssetsMXN
+    ),
     liquidezDebitoMXN: metrics.availableDebitMXN,
     totalInvertidoEstimadoMXN: metrics.totalInvestedMXN,
+    bienesYActivosMXN: metrics.totalPhysicalAssetsMXN,
     rendimientosInversionObtenidosRealesMXN: totalRealizedReturnsMXN,
     rendimientosInversionEstimadosDevengadosMXN: totalEstimatedAccruedMXN,
     pasivosDeudaTotalMXN: metrics.totalDebtMXN,

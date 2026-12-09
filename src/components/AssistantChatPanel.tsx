@@ -13,27 +13,26 @@ import {
 } from 'lucide-react';
 import { AssistantChatMessage, useAssistant } from '../context/AssistantContext';
 import { ToolExecutionRecord } from '../engine/assistantTools';
-
-export const QUICK_FINANCIAL_QUESTIONS = [
-  '¿Cuánto gasté este mes?',
-  '¿Qué tarjeta debo pagar primero?',
-  '¿Cuánto pagaré el siguiente mes?',
-  '¿Puedo comprar algo de $20,000 a 12 meses?',
-  '¿Qué meses serán financieramente complicados?',
-  '¿Cuál es mi patrimonio neto, liquidez e inversiones?',
-];
+import { QUICK_ASSISTANT_SUGGESTIONS } from '../engine/localAssistant';
 
 /**
- * Safe lightweight inline text formatter (supports **bold** strictly as React nodes, zero HTML injection).
+ * Safe lightweight inline text formatter (supports **bold** and *italic* strictly as React nodes, zero HTML injection).
  */
 function renderInlineSafe(text: string): React.ReactNode[] {
-  const segments = text.split(/(\*\*[^*]+\*\*)/g);
+  const segments = text.split(/(\*\*[^*]+\*\*|\*[^*]+\*)/g);
   return segments.map((seg, idx) => {
     if (seg.startsWith('**') && seg.endsWith('**') && seg.length > 4) {
       return (
         <strong key={idx} className="font-semibold text-zinc-900 dark:text-zinc-100">
           {seg.slice(2, -2)}
         </strong>
+      );
+    }
+    if (seg.startsWith('*') && seg.endsWith('*') && seg.length > 2) {
+      return (
+        <em key={idx} className="italic text-zinc-700 dark:text-zinc-300">
+          {seg.slice(1, -1)}
+        </em>
       );
     }
     return <React.Fragment key={idx}>{seg}</React.Fragment>;
@@ -83,13 +82,13 @@ function ToolAuditAccordion({ tools }: { tools: ToolExecutionRecord[] }) {
       <button
         type="button"
         onClick={() => setOpen((v) => !v)}
-        className="inline-flex items-center gap-1.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-400 hover:underline"
+        className="inline-flex items-center gap-1.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-400 hover:underline text-left"
       >
         <Calculator className="h-3 w-3 shrink-0" />
         <span>
-          Calculado con motor determinista ({tools.map((t) => t.name).join(', ')})
+          Calculado con motor determinista ({tools.map((t) => t.label).join(' · ')})
         </span>
-        {open ? <ChevronUp className="h-3 w-3" /> : <ChevronDown className="h-3 w-3" />}
+        {open ? <ChevronUp className="h-3 w-3 shrink-0" /> : <ChevronDown className="h-3 w-3 shrink-0" />}
       </button>
 
       {open && (
@@ -100,10 +99,12 @@ function ToolAuditAccordion({ tools }: { tools: ToolExecutionRecord[] }) {
               className="rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#121215] p-2.5 text-[11px]"
             >
               <div className="flex items-center justify-between gap-2 mb-1">
-                <span className="font-mono font-semibold text-zinc-800 dark:text-zinc-200">
-                  {tool.name}()
+                <span className="font-semibold text-zinc-800 dark:text-zinc-200">
+                  {tool.label}
                 </span>
-                <span className="text-zinc-500">{tool.label}</span>
+                <span className="text-[10px] text-emerald-600 dark:text-emerald-400">
+                  Cálculo local verificado
+                </span>
               </div>
               <pre className="max-h-48 overflow-auto font-mono text-[10px] leading-relaxed text-zinc-600 dark:text-zinc-400 whitespace-pre-wrap break-all">
                 {JSON.stringify(tool.result, null, 2)}
@@ -151,7 +152,7 @@ export const AssistantChatPanel: React.FC<AssistantChatPanelProps> = ({
       className={`flex flex-col bg-white dark:bg-[#121215] ${
         compact
           ? 'h-full'
-          : 'rounded-xl border border-zinc-200 dark:border-zinc-800 min-h-[600px] max-h-[78vh]'
+          : 'rounded-xl border border-zinc-200 dark:border-zinc-800 min-h-[600px] max-h-[80vh]'
       }`}
     >
       {/* Header */}
@@ -162,10 +163,10 @@ export const AssistantChatPanel: React.FC<AssistantChatPanelProps> = ({
           </div>
           <div className="min-w-0">
             <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100 truncate">
-              Asistente Financiero Gemini
+              Asistente Financiero KUX
             </h2>
             <p className="text-[11px] text-zinc-500 truncate">
-              Function Calling determinista · Cifras exactas en MXN
+              Motor local gratuito · Sin API Key · Cifras exactas en MXN
             </p>
           </div>
         </div>
@@ -208,7 +209,7 @@ export const AssistantChatPanel: React.FC<AssistantChatPanelProps> = ({
       <div className="flex items-center gap-2 px-4 sm:px-5 py-2 border-b border-zinc-200/70 dark:border-zinc-800/70 bg-zinc-50 dark:bg-[#09090B] text-[11px] text-zinc-500 shrink-0">
         <ShieldCheck className="h-3.5 w-3.5 text-emerald-500 shrink-0" />
         <span className="truncate">
-          Solo lectura · Nunca inventa cifras ni ejecuta movimientos sin tu confirmación.
+          100% local y privado · Solo lectura sobre tus cifras reales en KUX.
         </span>
       </div>
 
@@ -217,18 +218,22 @@ export const AssistantChatPanel: React.FC<AssistantChatPanelProps> = ({
         {messages.length === 0 ? (
           <div className="space-y-4 py-2">
             <p className="text-xs sm:text-sm text-zinc-600 dark:text-zinc-400">
-              Consulta tus finanzas reales con precisión contable. Gemini consulta directamente las
-              funciones del motor financiero antes de responder:
+              Pregunta en español sobre tus deudas, tarjetas, gastos (incluyendo Mascotas),
+              patrimonio o simulaciones de compra. El motor financiero local responde al instante sin
+              costo ni llaves externas:
             </p>
             <div className={`grid gap-2 ${compact ? 'grid-cols-1' : 'grid-cols-1 sm:grid-cols-2'}`}>
-              {QUICK_FINANCIAL_QUESTIONS.map((q) => (
+              {QUICK_ASSISTANT_SUGGESTIONS.map((item) => (
                 <button
-                  key={q}
+                  key={item.label}
                   type="button"
-                  onClick={() => void sendMessage(q)}
-                  className="rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-[#09090B] px-3 py-2.5 text-left text-xs text-zinc-700 dark:text-zinc-300 hover:border-emerald-500 hover:text-zinc-900 dark:hover:text-zinc-100 transition-colors"
+                  onClick={() => void sendMessage(item.prompt)}
+                  className="rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-[#09090B] px-3 py-2.5 text-left hover:border-emerald-500 transition-colors group"
                 >
-                  {q}
+                  <div className="text-xs font-medium text-zinc-900 dark:text-zinc-100 group-hover:text-emerald-600 dark:group-hover:text-emerald-400">
+                    {item.label}
+                  </div>
+                  <div className="mt-0.5 text-[11px] text-zinc-500 line-clamp-1">{item.prompt}</div>
                 </button>
               ))}
             </div>
@@ -240,7 +245,7 @@ export const AssistantChatPanel: React.FC<AssistantChatPanelProps> = ({
               className={`flex ${msg.role === 'user' ? 'justify-end' : 'justify-start'}`}
             >
               <div
-                className={`max-w-[90%] rounded-xl px-4 py-3 text-xs sm:text-sm leading-relaxed ${
+                className={`max-w-[92%] rounded-xl px-4 py-3 text-xs sm:text-sm leading-relaxed ${
                   msg.role === 'user'
                     ? 'bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-950'
                     : 'border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-[#09090B] text-zinc-800 dark:text-zinc-200'
@@ -268,6 +273,23 @@ export const AssistantChatPanel: React.FC<AssistantChatPanelProps> = ({
             <span>{error}</span>
           </div>
         )}
+      </div>
+
+      {/* Quick Suggestions Strip below chat */}
+      <div className="border-t border-zinc-200/80 dark:border-zinc-800/80 bg-zinc-50/70 dark:bg-[#09090B]/70 px-3 py-2 shrink-0">
+        <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
+          {QUICK_ASSISTANT_SUGGESTIONS.map((item) => (
+            <button
+              key={item.label}
+              type="button"
+              disabled={loading}
+              onClick={() => void sendMessage(item.prompt)}
+              className="shrink-0 rounded-md border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#121215] px-2.5 py-1 text-[11px] font-medium text-zinc-700 dark:text-zinc-300 hover:border-emerald-500 hover:text-emerald-600 dark:hover:text-emerald-400 disabled:opacity-40 transition-colors"
+            >
+              {item.label}
+            </button>
+          ))}
+        </div>
       </div>
 
       {/* Input Bar */}

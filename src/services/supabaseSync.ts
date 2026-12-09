@@ -24,7 +24,11 @@ import { isSupabaseConfigured, supabase } from './supabaseClient';
 import { normalizeDatabase } from './storage';
 import { getDeviceProfileById } from './deviceProfiles';
 import { generateDeterministicLinkCode, normalizeLinkCode } from '../utils/linkCode';
-import { DEFAULT_CATEGORIES, DEFAULT_EXCHANGE_RATES } from '../utils/format';
+import {
+  DEFAULT_CATEGORIES,
+  DEFAULT_EXCHANGE_RATES,
+  ensureSystemCategories,
+} from '../utils/format';
 
 export type SupabaseRelationship = 'pareja' | 'familia' | 'amigo';
 
@@ -727,10 +731,11 @@ function parseVaultPayloadSafe(raw: unknown): SupabaseVaultPayload | null {
     physicalAssets: Array.isArray(obj.physicalAssets)
       ? (obj.physicalAssets as PhysicalAsset[])
       : [],
-    categories:
+    categories: ensureSystemCategories(
       Array.isArray(obj.categories) && obj.categories.length > 0
         ? (obj.categories as Category[])
-        : DEFAULT_CATEGORIES.map((c) => ({ ...c })),
+        : DEFAULT_CATEGORIES.map((c) => ({ ...c }))
+    ),
     automations: Array.isArray(obj.automations) ? (obj.automations as AutomationRule[]) : [],
     automationOccurrences: Array.isArray(obj.automationOccurrences)
       ? (obj.automationOccurrences as AutomationOccurrence[])

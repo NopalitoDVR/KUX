@@ -13,7 +13,11 @@ import {
   getMexicoCityTodayISO,
   parseISOParts,
 } from '../engine/businessDays';
-import { DEFAULT_CATEGORIES, DEFAULT_EXCHANGE_RATES } from '../utils/format';
+import {
+  DEFAULT_CATEGORIES,
+  DEFAULT_EXCHANGE_RATES,
+  ensureSystemCategories,
+} from '../utils/format';
 import { generateDeterministicLinkCode, normalizeLinkCode } from '../utils/linkCode';
 import { DEFAULT_PROFILE_IDS } from './demoData';
 
@@ -437,8 +441,9 @@ export function normalizeDatabase(raw: Partial<FinanceDatabase> | null): Finance
     transactions,
     installmentPlans,
     physicalAssets,
-    categories:
-      Array.isArray(raw.categories) && raw.categories.length > 0 ? raw.categories : base.categories,
+    categories: ensureSystemCategories(
+      Array.isArray(raw.categories) && raw.categories.length > 0 ? raw.categories : base.categories
+    ),
     automations,
     automationOccurrences: Array.isArray(raw.automationOccurrences)
       ? raw.automationOccurrences

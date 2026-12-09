@@ -18,6 +18,7 @@ import {
   Square,
   CalendarClock,
   Gift,
+  Sparkles,
 } from 'lucide-react';
 import {
   BankPromotion,
@@ -49,6 +50,7 @@ import { addMonthsISO, formatDateES, formatMXN, formatPct, round2 } from '../uti
 
 interface InstallmentsPageProps {
   onNewExpense: () => void;
+  onPrepayPromo?: (opts?: { cardId?: string; planId?: string }) => void;
 }
 
 type ActiveTab = 'msi' | 'catalog' | 'reconciliation';
@@ -75,7 +77,10 @@ function isSafeHttpUrl(url: string): boolean {
   }
 }
 
-export const InstallmentsPage: React.FC<InstallmentsPageProps> = ({ onNewExpense }) => {
+export const InstallmentsPage: React.FC<InstallmentsPageProps> = ({
+  onNewExpense,
+  onPrepayPromo,
+}) => {
   const {
     db,
     toggleInstallmentEntryStatus,
@@ -575,7 +580,20 @@ export const InstallmentsPage: React.FC<InstallmentsPageProps> = ({ onNewExpense
           </button>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          {activeTab === 'msi' &&
+            onPrepayPromo &&
+            plans.some(({ stats }) => stats.pendingCount > 0) && (
+              <button
+                type="button"
+                onClick={() =>
+                  onPrepayPromo(cardFilter !== 'all' ? { cardId: cardFilter } : undefined)
+                }
+                className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-3.5 py-2 text-xs font-medium text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20 whitespace-nowrap"
+              >
+                <Sparkles className="h-3.5 w-3.5" /> Abonar / Liquidar promo o deuda
+              </button>
+            )}
           {activeTab === 'catalog' ? (
             <button
               type="button"
@@ -815,15 +833,35 @@ export const InstallmentsPage: React.FC<InstallmentsPageProps> = ({ onNewExpense
                         </div>
                       </button>
 
-                      <div className="flex items-center gap-2 shrink-0">
-                        <div className="text-right mr-2">
+                      <div className="flex flex-wrap items-center gap-2 shrink-0">
+                        <div className="text-right mr-1">
                           <div className="text-[11px] text-zinc-500">
-                            {plan.kind === 'one_time_deferred' ? 'Pago diferido' : 'Mensualidad'}
+                            {stats.pendingCount === 0
+                              ? 'Estado'
+                              : plan.kind === 'one_time_deferred'
+                                ? 'Pago diferido'
+                                : 'Mensualidad'}
                           </div>
                           <div className="font-mono text-sm font-semibold tabular-nums text-zinc-900 dark:text-zinc-100">
-                            {formatMXN(plan.monthlyPaymentMXN)}
+                            {stats.pendingCount === 0 ? (
+                              <span className="text-emerald-600 dark:text-emerald-400">Liquidado</span>
+                            ) : (
+                              formatMXN(plan.monthlyPaymentMXN)
+                            )}
                           </div>
                         </div>
+                        {onPrepayPromo && stats.pendingCount > 0 && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onPrepayPromo({ cardId: plan.accountId, planId: plan.id })
+                            }
+                            className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-2.5 py-1.5 text-xs font-medium text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20 whitespace-nowrap"
+                          >
+                            <Sparkles className="h-3.5 w-3.5" />
+                            Abonar / Liquidar
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={() => openEditPlanModal(plan)}

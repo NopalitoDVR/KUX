@@ -264,9 +264,21 @@ export type TransactionType =
   | 'expense'
   | 'transfer'
   | 'card_payment'
+  | 'cash_withdrawal'
   | 'investment'
   | 'withdrawal'
   | 'adjustment';
+
+export interface CashWithdrawalFeeDetails {
+  feeType: 'pct' | 'fixed';
+  feeValue: number;
+  feeBaseMXN: number;
+  includeIVA: boolean;
+  ivaPct: number;
+  ivaMXN: number;
+  totalFeeMXN: number;
+  totalCardChargeMXN: number;
+}
 
 export type TransactionStatus = 'confirmed' | 'pending';
 
@@ -382,7 +394,10 @@ export interface Transaction {
   tags: string[];
   status: TransactionStatus;
   promotion?: TransactionPromotion;
+  cashWithdrawalFee?: CashWithdrawalFeeDetails;
   installmentPlanId?: string;
+  /** Linked installment plan ID when a card_payment prepays or liquidates a specific promo/MSI */
+  prepaymentPlanId?: string;
   automationOccurrenceId?: string; // links back to confirmed automation occurrence for strict idempotency
   adjustmentReason?: string;
   adjustmentDirection?: 'increase' | 'decrease';

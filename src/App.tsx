@@ -22,6 +22,7 @@ import { FloatingAssistant } from './components/FloatingAssistant';
 import { TransactionModal } from './components/TransactionModal';
 import { AccountModal } from './components/AccountModal';
 import { CardPaymentModal } from './components/CardPaymentModal';
+import { PromoPayoffModal } from './components/PromoPayoffModal';
 import { AdjustmentModal } from './components/AdjustmentModal';
 import { ConfirmModal } from './components/ConfirmModal';
 import { InvestmentMaturityModal } from './components/InvestmentMaturityModal';
@@ -54,7 +55,7 @@ const ROUTE_TITLES: Record<NavigationRoute, string> = {
   calendar: 'Calendario anual',
   profiles: 'Mi Círculo y perfiles',
   excel: 'Excel y respaldos',
-  assistant: 'Asistente Gemini',
+  assistant: 'Asistente financiero',
 };
 
 const WorkspaceShell: React.FC = () => {
@@ -91,6 +92,7 @@ const WorkspaceShell: React.FC = () => {
   const [editingTx, setEditingTx] = useState<Transaction | null>(null);
   const [defaultTxType, setDefaultTxType] = useState<TransactionType>('expense');
   const [defaultTxAccountId, setDefaultTxAccountId] = useState<string | undefined>(undefined);
+  const [defaultTxCategoryId, setDefaultTxCategoryId] = useState<string | undefined>(undefined);
 
   const [accModalOpen, setAccModalOpen] = useState(false);
   const [editingAcc, setEditingAcc] = useState<Account | null>(null);
@@ -98,6 +100,10 @@ const WorkspaceShell: React.FC = () => {
 
   const [payCardSummary, setPayCardSummary] = useState<CreditCardSummary | null>(null);
   const [payingLoan, setPayingLoan] = useState<LoanAccount | null>(null);
+  const [promoPayoffTarget, setPromoPayoffTarget] = useState<{
+    cardId?: string;
+    planId?: string;
+  } | null>(null);
   const [adjustingAcc, setAdjustingAcc] = useState<Account | null>(null);
 
   // Matured Fixed Investments Interactive Modal state
@@ -175,10 +181,15 @@ const WorkspaceShell: React.FC = () => {
     }
   };
 
-  const openNewTransaction = (type: TransactionType = 'expense', accountId?: string) => {
+  const openNewTransaction = (
+    type: TransactionType = 'expense',
+    accountId?: string,
+    categoryId?: string
+  ) => {
     setEditingTx(null);
     setDefaultTxType(type);
     setDefaultTxAccountId(accountId);
+    setDefaultTxCategoryId(categoryId);
     setTxModalOpen(true);
   };
 
@@ -186,6 +197,7 @@ const WorkspaceShell: React.FC = () => {
     setEditingTx(tx);
     setDefaultTxType(tx.type);
     setDefaultTxAccountId(tx.accountId);
+    setDefaultTxCategoryId(undefined);
     setTxModalOpen(true);
   };
 
@@ -502,7 +514,7 @@ const WorkspaceShell: React.FC = () => {
             <>
               {activeRoute === 'dashboard' && (
                 <DashboardPage
-                  onNewTransaction={() => openNewTransaction('expense')}
+                  onNewTransaction={(catId) => openNewTransaction('expense', undefined, catId)}
                   onNewAccount={() => openNewAccount('debit')}
                   onPayCard={(summary) => setPayCardSummary(summary)}
                   onRequestDemoData={requestDemoData}
@@ -511,7 +523,9 @@ const WorkspaceShell: React.FC = () => {
 
               {activeRoute === 'transactions' && (
                 <TransactionsPage
-                  onNewTransaction={(t) => openNewTransaction(t ?? 'expense')}
+                  onNewTransaction={(t, catId) =>
+                    openNewTransaction(t ?? 'expense', undefined, catId)
+                  }
                   onEditTransaction={openEditTransaction}
                   onDeleteTransaction={requestDeleteTransaction}
                 />
@@ -528,6 +542,8 @@ const WorkspaceShell: React.FC = () => {
                     setPayingLoan(null);
                     setPayCardSummary(summary);
                   }}
+                  onPrepayPromo={(cardId) => setPromoPayoffTarget({ cardId })}
+                  onCashWithdrawal={(accountId) => openNewTransaction('cash_withdrawal', accountId)}
                   onPayLoan={(loan) => {
                     setPayCardSummary(null);
                     setPayingLoan(loan);
@@ -537,7 +553,10 @@ const WorkspaceShell: React.FC = () => {
               )}
 
               {activeRoute === 'installments' && (
-                <InstallmentsPage onNewExpense={() => openNewTransaction('expense')} />
+                <InstallmentsPage
+                  onNewExpense={() => openNewTransaction('expense')}
+                  onPrepayPromo={(opts) => setPromoPayoffTarget(opts ?? {})}
+                />
               )}
 
               {activeRoute === 'investments' && (
@@ -581,6 +600,7 @@ const WorkspaceShell: React.FC = () => {
         editingTransaction={editingTx}
         defaultType={defaultTxType}
         defaultAccountId={defaultTxAccountId}
+        defaultCategoryId={defaultTxCategoryId}
         onClose={() => setTxModalOpen(false)}
       />
 
@@ -600,6 +620,13 @@ const WorkspaceShell: React.FC = () => {
           setPayCardSummary(null);
           setPayingLoan(null);
         }}
+      />
+
+      <PromoPayoffModal
+        open={Boolean(promoPayoffTarget)}
+        initialCardId={promoPayoffTarget?.cardId}
+        initialPlanId={promoPayoffTarget?.planId}
+        onClose={() => setPromoPayoffTarget(null)}
       />
 
       <InvestmentMaturityModal

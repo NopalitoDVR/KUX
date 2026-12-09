@@ -35,6 +35,7 @@ export const DEFAULT_CATEGORIES: Category[] = [
 
   // Gastos No Esenciales / Estilo de Vida
   { id: 'cat-dining', name: 'Restaurantes y Café', type: 'expense', isEssential: false, color: '#F97316' },
+  { id: 'cat-pets', name: 'Mascotas', type: 'expense', isEssential: false, color: '#84CC16' },
   { id: 'cat-tech', name: 'Tecnología y Electrónica', type: 'expense', isEssential: false, color: '#38BDF8' },
   { id: 'cat-shopping', name: 'Compras y Ropa', type: 'expense', isEssential: false, color: '#EC4899' },
   { id: 'cat-subscriptions', name: 'Suscripciones y Software', type: 'expense', isEssential: false, color: '#A855F7' },
@@ -45,6 +46,32 @@ export const DEFAULT_CATEGORIES: Category[] = [
   { id: 'cat-internal', name: 'Movimiento entre Cuentas', type: 'both', isEssential: false, color: '#71717A' },
   { id: 'cat-adjustment', name: 'Ajuste Contable Auditado', type: 'both', isEssential: false, color: '#A1A1AA' },
 ];
+
+export function isPetsCategory(cat?: Category | null, categoryId?: string): boolean {
+  if (categoryId === 'cat-pets' || cat?.id === 'cat-pets') return true;
+  if (!cat?.name) return false;
+  const normalized = cat.name
+    .trim()
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '');
+  return normalized === 'mascotas' || normalized === 'mascota' || normalized.includes('mascota');
+}
+
+export function ensureSystemCategories(categories?: Category[] | null): Category[] {
+  if (!Array.isArray(categories) || categories.length === 0) {
+    return DEFAULT_CATEGORIES.map((c) => ({ ...c }));
+  }
+  const hasPets = categories.some((c) => isPetsCategory(c, c.id));
+  if (hasPets) return categories;
+  const petsDefault = DEFAULT_CATEGORIES.find((c) => c.id === 'cat-pets');
+  if (!petsDefault) return categories;
+  const otherIdx = categories.findIndex((c) => c.id === 'cat-other-exp');
+  if (otherIdx >= 0) {
+    return [...categories.slice(0, otherIdx), { ...petsDefault }, ...categories.slice(otherIdx)];
+  }
+  return [...categories, { ...petsDefault }];
+}
 
 export const PAYMENT_METHODS = [
   'Tarjeta de crédito',

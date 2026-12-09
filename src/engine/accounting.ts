@@ -413,6 +413,11 @@ export function computeAccountBalanceMXN(
           // Debit pays credit card -> decreases debit balance
           if (tx.accountId === account.id) balance = round2(balance - tx.amountMXN);
           break;
+        case 'cash_withdrawal':
+          // Cash withdrawal from debit decreases source debit and credits destination cash/debit account
+          if (tx.accountId === account.id) balance = round2(balance - tx.amountMXN);
+          if (tx.toAccountId === account.id) balance = round2(balance + tx.amountMXN);
+          break;
         case 'investment':
           // Debit funds investment -> decreases debit balance
           if (tx.accountId === account.id) balance = round2(balance - tx.amountMXN);
@@ -454,6 +459,13 @@ export function computeAccountBalanceMXN(
           ) {
             debt = round2(debt - (tx.promotion.creditedCashbackMXN ?? 0));
           }
+        }
+        break;
+      case 'cash_withdrawal':
+        // Credit card / loan cash advance increases debt by principal + withdrawal fee + IVA
+        if (tx.accountId === account.id) {
+          const totalCharge = tx.cashWithdrawalFee?.totalCardChargeMXN ?? tx.amountMXN;
+          debt = round2(debt + totalCharge);
         }
         break;
       case 'card_payment':

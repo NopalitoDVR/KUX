@@ -306,6 +306,14 @@ interface FinanceContextValue {
   toggleInstallmentEntryStatus: (planId: string, installmentNumber: number) => void;
   updateInstallmentPlan: (planId: string, draft: InitialMsiDraft) => void;
   deleteInstallmentPlan: (planId: string, deleteLinkedTransaction?: boolean) => void;
+  prepayInstallmentPlan: (params: {
+    planId: string;
+    amountMXN: number;
+    liquidateAll?: boolean;
+    fromDebitAccountId?: string;
+    date: string;
+    notes?: string;
+  }) => void;
 
   // Categories
   addCategory: (cat: Omit<Category, 'id'>) => Category;
@@ -2993,6 +3001,132 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
     [commit, notify]
   );
 
+  const prepayInstallmentPlan = useCallback(
+    (params: {
+      planId: string;
+      amountMXN: number;
+      liquidateAll?: boolean;
+      fromDebitAccountId?: string;
+      date: string;
+      notes?: string;
+    }) => {
+      const plan = rawDb.installmentPlans.find((p) => p.id === params.planId);
+      if (!plan) return;
+      const card = rawDb.accounts.find((a) => a.id === plan.accountId);
+      if (!card) return;
+      const debit = params.fromDebitAccountId
+        ? rawDb.accounts.find((a) => a.id === params.fromDebitAccountId && a.type === 'debit')
+        : undefined;
+
+      const pendingEntries = plan.entries.filter((e) => e.status === 'pending');
+      const remainingBalanceMXN = round2(
+        pendingEntries.reduce((sum, e) => sum + e.amountMXN, 0)
+      );
+      if (remainingBalanceMXN <= 0) return;
+
+      const effectiveAmount = params.liquidateAll
+        ? remainingBalanceMXN
+        : Math.min(remainingBalanceMXN, round2(Math.max(0, params.amountMXN)));
+      if (effectiveAmount <= 0) return;
+
+      const isFullLiquidation = Boolean(
+        params.liquidateAll || effectiveAmount >= remainingBalanceMXN - 0.01
+      );
+
+      let remainingToApply = effectiveAmount;
+      const updatedEntries = plan.entries.map((entry) => {
+        if (entry.status !== 'pending') return entry;
+        if (isFullLiquidation) {
+          return {
+            ...entry,
+            status: 'paid' as const,
+            paidDate: params.date,
+          };
+        }
+        if (remainingToApply <= 0.005) return entry;
+        if (remainingToApply >= entry.amountMXN - 0.005) {
+          remainingToApply = round2(Math.max(0, remainingToApply - entry.amountMXN));
+          return {
+            ...entry,
+            status: 'paid' as const,
+            paidDate: params.date,
+          };
+        }
+        // Partial reduction of this installment entry
+        const nextAmount = round2(Math.max(0.01, entry.amountMXN - remainingToApply));
+        const ratio = entry.amountMXN > 0 ? nextAmount / entry.amountMXN : 1;
+        const nextInterest = round2(entry.interestMXN * ratio);
+        const nextPrincipal = round2(nextAmount - nextInterest);
+        remainingToApply = 0;
+        return {
+          ...entry,
+          amountMXN: nextAmount,
+          principalMXN: nextPrincipal,
+          interestMXN: nextInterest,
+        };
+      });
+
+      const remainingPendingAfter = updatedEntries.filter((e) => e.status === 'pending');
+      const updatedMonthlyPaymentMXN =
+        remainingPendingAfter.length === 0
+          ? 0
+          : remainingPendingAfter.length === 1
+            ? remainingPendingAfter[0].amountMXN
+            : Math.max(...remainingPendingAfter.map((e) => e.amountMXN));
+
+      const tx: Transaction = {
+        id: generateId('tx'),
+        ownerId: debit?.ownerId || card.ownerId || plan.ownerId || defaultOwnerId,
+        type: 'card_payment',
+        description: isFullLiquidation
+          ? `Liquidación promo: ${plan.description}`
+          : `Abono adelantado promo: ${plan.description}`,
+        amountOriginal: effectiveAmount,
+        currency: 'MXN',
+        exchangeRate: 1,
+        amountMXN: effectiveAmount,
+        date: params.date,
+        categoryId: 'cat-internal',
+        accountId: debit ? debit.id : card.id,
+        toAccountId: card.id,
+        prepaymentPlanId: plan.id,
+        paymentMethod: debit ? 'Transferencia SPEI' : 'Abono directo a tarjeta',
+        merchant: card.type === 'credit' ? card.bank : card.name,
+        notes:
+          params.notes?.trim() ||
+          (isFullLiquidation
+            ? `Liquidación anticipada total del plan "${plan.description}" en ${card.name}.`
+            : `Abono adelantado de ${formatMXN(effectiveAmount)} al plan "${plan.description}" en ${card.name}.`),
+        tags: isFullLiquidation
+          ? ['liquidacion-promo', 'pago-tarjeta']
+          : ['abono-promo', 'pago-tarjeta'],
+        status: 'confirmed',
+        createdAt: new Date().toISOString(),
+      };
+
+      commit((prev) => ({
+        ...prev,
+        transactions: [tx, ...prev.transactions],
+        installmentPlans: prev.installmentPlans.map((p) =>
+          p.id === plan.id
+            ? {
+                ...p,
+                entries: updatedEntries,
+                monthlyPaymentMXN: updatedMonthlyPaymentMXN,
+              }
+            : p
+        ),
+      }));
+
+      notify(
+        isFullLiquidation
+          ? `Promoción "${plan.description}" liquidada (${formatMXN(effectiveAmount)}). Saldo y proyecciones actualizados.`
+          : `Abono de ${formatMXN(effectiveAmount)} aplicado a "${plan.description}". Saldo y cuotas actualizados.`
+      );
+    },
+    [commit, defaultOwnerId, notify, rawDb.accounts, rawDb.installmentPlans]
+  );
+
   const addCategory = useCallback(
     (cat: Omit<Category, 'id'>): Category => {
       const created: Category = { ...cat, id: generateId('cat') };
@@ -4093,6 +4227,7 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
     toggleInstallmentEntryStatus,
     updateInstallmentPlan,
     deleteInstallmentPlan,
+    prepayInstallmentPlan,
     addCategory,
     updateCategory,
     deleteCategory,

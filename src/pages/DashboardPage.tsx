@@ -30,15 +30,18 @@ import {
   AlertTriangle,
   Clock,
   ArrowLeftRight,
+  PawPrint,
 } from 'lucide-react';
 import { useFinance } from '../context/FinanceContext';
 import { CreditCardSummary } from '../engine/creditCard';
+import { getEffectiveExpenseChargeMXN } from '../engine/accounting';
+import { classifyTransactionForView } from '../engine/analytics';
 import { AUTOMATION_KIND_META } from '../engine/automations';
-import { formatDateES, formatMXN, formatPct } from '../utils/format';
+import { formatDateES, formatMXN, formatPct, isPetsCategory, round2 } from '../utils/format';
 import { OwnerTag } from '../components/ProfileAvatar';
 
 interface DashboardPageProps {
-  onNewTransaction: () => void;
+  onNewTransaction: (defaultCategoryId?: string) => void;
   onNewAccount: () => void;
   onPayCard: (summary: CreditCardSummary) => void;
   onRequestDemoData: () => void;
@@ -83,6 +86,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
     db,
     metrics,
     profileMap,
+    visibleOwnerIds,
     activeChartColors,
     setActiveRoute,
     automationAlerts,
@@ -98,6 +102,54 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
   const soonCount = automationAlerts.filter(
     (a) => a.alertBucket === 'tomorrow' || a.alertBucket === 'soon_3d'
   ).length;
+
+  const petsSummary = React.useMemo(() => {
+    const categoryMap = new Map(db.categories.map((c) => [c.id, c]));
+    const petsCat = db.categories.find((c) => isPetsCategory(c, c.id));
+    const activePrefix =
+      metrics.periodMode === 'monthly'
+        ? `${metrics.selectedYear}-${String(metrics.selectedMonth + 1).padStart(2, '0')}`
+        : `${metrics.selectedYear}-`;
+
+    let periodMXN = 0;
+    let periodCount = 0;
+    let totalAccumulatedMXN = 0;
+    let totalCount = 0;
+
+    for (const tx of db.transactions) {
+      if (tx.status !== 'confirmed') continue;
+      if (classifyTransactionForView(tx, visibleOwnerIds) !== 'expense') continue;
+      const cat = categoryMap.get(tx.categoryId);
+      if (!isPetsCategory(cat, tx.categoryId)) continue;
+      const charge = getEffectiveExpenseChargeMXN(tx);
+      totalAccumulatedMXN = round2(totalAccumulatedMXN + charge);
+      totalCount += 1;
+      if (tx.date.startsWith(activePrefix)) {
+        periodMXN = round2(periodMXN + charge);
+        periodCount += 1;
+      }
+    }
+
+    const periodSharePct =
+      metrics.periodExpenseMXN > 0 ? round2((periodMXN / metrics.periodExpenseMXN) * 100) : 0;
+
+    return {
+      categoryId: petsCat?.id ?? 'cat-pets',
+      periodMXN,
+      periodCount,
+      periodSharePct,
+      totalAccumulatedMXN,
+      totalCount,
+    };
+  }, [
+    db.categories,
+    db.transactions,
+    visibleOwnerIds,
+    metrics.periodMode,
+    metrics.selectedYear,
+    metrics.selectedMonth,
+    metrics.periodExpenseMXN,
+  ]);
 
   return (
     <div className="space-y-6">
@@ -473,6 +525,62 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
         </section>
       )}
 
+      {/* Mascotas Spending Breakdown Card (Current Period + Total Accumulated) */}
+      <section className="kux-card rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#121215] px-5 py-4">
+        <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-4">
+          <div className="flex items-start gap-3 min-w-0">
+            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-lime-500/30 bg-lime-500/10 text-lime-600 dark:text-lime-400">
+              <PawPrint className="h-4 w-4" />
+            </div>
+            <div className="min-w-0">
+              <h3 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+                Seguimiento de Mascotas
+              </h3>
+              <p className="text-xs text-zinc-500 dark:text-zinc-400">
+                Alimento, veterinario, accesorios y cuidados en {metrics.periodLabel} y acumulado histórico
+              </p>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 sm:grid-cols-3 gap-4 md:gap-6 items-center">
+            <div>
+              <div className="text-[11px] text-zinc-500">Gasto ({metrics.periodLabel})</div>
+              <div className="mt-0.5 font-mono text-base font-semibold tabular-nums text-zinc-900 dark:text-zinc-100">
+                {formatMXN(petsSummary.periodMXN)}
+              </div>
+              <div className="text-[11px] text-zinc-500 tabular-nums">
+                {petsSummary.periodCount} mov. · {formatPct(petsSummary.periodSharePct, 1)} del gasto
+              </div>
+            </div>
+            <div>
+              <div className="text-[11px] text-zinc-500">Acumulado total</div>
+              <div className="mt-0.5 font-mono text-base font-semibold tabular-nums text-lime-600 dark:text-lime-400">
+                {formatMXN(petsSummary.totalAccumulatedMXN)}
+              </div>
+              <div className="text-[11px] text-zinc-500 tabular-nums">
+                {petsSummary.totalCount} mov. históricos
+              </div>
+            </div>
+            <div className="col-span-2 sm:col-span-1 flex items-center gap-2 sm:justify-end">
+              <button
+                type="button"
+                onClick={() => onNewTransaction(petsSummary.categoryId)}
+                className="inline-flex items-center gap-1 rounded-lg border border-lime-500/40 bg-lime-500/10 px-3 py-1.5 text-xs font-medium text-lime-700 dark:text-lime-300 hover:bg-lime-500/20 whitespace-nowrap"
+              >
+                <Plus className="h-3.5 w-3.5" /> Registrar gasto
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveRoute('transactions')}
+                className="text-xs font-medium text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100 whitespace-nowrap"
+              >
+                Ver detalle
+              </button>
+            </div>
+          </div>
+        </div>
+      </section>
+
       {/* Operational Panels: Upcoming Payments & Cards Approaching Cutoff */}
       <section className="grid grid-cols-1 lg:grid-cols-2 gap-6 items-stretch">
         {/* Upcoming Payments */}
@@ -501,7 +609,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
                 </p>
                 <button
                   type="button"
-                  onClick={onNewTransaction}
+                  onClick={() => onNewTransaction()}
                   className="mt-3 inline-flex items-center gap-1.5 text-xs font-medium text-emerald-600 dark:text-emerald-400 hover:underline"
                 >
                   <Plus className="h-3.5 w-3.5" /> Registrar movimiento o MSI

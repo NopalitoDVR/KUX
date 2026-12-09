@@ -194,8 +194,13 @@ export function computeCreditCardSummary(
           postCutoffPurchasesMXN = round2(postCutoffPurchasesMXN + getEffectiveExpenseChargeMXN(tx));
         }
       }
+      if (tx.type === 'cash_withdrawal' && tx.accountId === card.id) {
+        const totalCharge = tx.cashWithdrawalFee?.totalCardChargeMXN ?? tx.amountMXN;
+        postCutoffPurchasesMXN = round2(postCutoffPurchasesMXN + totalCharge);
+      }
       if (
         tx.type === 'card_payment' &&
+        !tx.prepaymentPlanId &&
         (tx.toAccountId === card.id || (!tx.toAccountId && tx.accountId === card.id))
       ) {
         paymentsSinceCutoffMXN = round2(paymentsSinceCutoffMXN + tx.amountMXN);

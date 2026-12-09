@@ -1474,7 +1474,9 @@ export function exportAccountStatementXLSX(
       if (account.type === 'credit' || account.type === 'loan') {
         if (tx.accountId === account.id) {
           if (tx.type === 'expense') delta += tx.amountMXN;
-          else if (tx.type === 'income') delta -= tx.amountMXN;
+          else if (tx.type === 'cash_withdrawal') {
+            delta += tx.cashWithdrawalFee?.totalCardChargeMXN ?? tx.amountMXN;
+          } else if (tx.type === 'income') delta -= tx.amountMXN;
           else if (tx.type === 'adjustment') {
             delta += tx.adjustmentDirection === 'decrease' ? -tx.amountMXN : tx.amountMXN;
           }
@@ -1486,7 +1488,12 @@ export function exportAccountStatementXLSX(
         // Debit or Investment
         if (tx.accountId === account.id) {
           if (tx.type === 'income') delta += tx.amountMXN;
-          else if (tx.type === 'expense' || tx.type === 'card_payment' || tx.type === 'withdrawal') {
+          else if (
+            tx.type === 'expense' ||
+            tx.type === 'card_payment' ||
+            tx.type === 'withdrawal' ||
+            tx.type === 'cash_withdrawal'
+          ) {
             delta -= tx.amountMXN;
           } else if (tx.type === 'transfer' || tx.type === 'investment') {
             delta -= tx.amountMXN;
@@ -1494,7 +1501,13 @@ export function exportAccountStatementXLSX(
             delta += tx.adjustmentDirection === 'decrease' ? -tx.amountMXN : tx.amountMXN;
           }
         }
-        if (tx.toAccountId === account.id && (tx.type === 'transfer' || tx.type === 'investment' || tx.type === 'withdrawal')) {
+        if (
+          tx.toAccountId === account.id &&
+          (tx.type === 'transfer' ||
+            tx.type === 'investment' ||
+            tx.type === 'withdrawal' ||
+            tx.type === 'cash_withdrawal')
+        ) {
           delta += tx.amountMXN;
         }
       }

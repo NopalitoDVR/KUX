@@ -50,7 +50,7 @@ const NAV_ITEMS: Array<{
   { route: 'calendar', label: 'Calendario Anual', icon: Calendar, group: 'planning' },
   { route: 'profiles', label: 'Mi Círculo y Perfiles', icon: Users, group: 'tools' },
   { route: 'excel', label: 'Excel y Respaldos', icon: FileSpreadsheet, group: 'tools' },
-  { route: 'assistant', label: 'Asistente Gemini', icon: Sparkles, group: 'tools' },
+  { route: 'assistant', label: 'Asistente Financiero', icon: Sparkles, group: 'tools' },
 ];
 
 export const Sidebar: React.FC<SidebarProps> = ({

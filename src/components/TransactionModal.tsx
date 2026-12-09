@@ -9,11 +9,16 @@ import {
   CheckCircle2,
   Gift,
   CalendarClock,
+  Banknote,
+  PawPrint,
 } from 'lucide-react';
 import {
+  Account,
   CardRewardBenefitType,
+  CashWithdrawalFeeDetails,
   CreditAccount,
   CurrencyCode,
+  DebitAccount,
   PaymentModality,
   PromotionKind,
   PromotionReconciliationStatus,
@@ -49,16 +54,21 @@ interface TransactionModalProps {
   editingTransaction: Transaction | null;
   defaultType?: TransactionType;
   defaultAccountId?: string;
+  defaultCategoryId?: string;
   onClose: () => void;
 }
+
+const AUTO_CASH_ACCOUNT_SENTINEL = '__auto_cash__';
+const UNLINKED_CASH_SENTINEL = '__cash_pocket__';
 
 const TX_TYPE_OPTIONS: Array<{ id: TransactionType; label: string }> = [
   { id: 'expense', label: 'Gasto' },
   { id: 'income', label: 'Ingreso' },
+  { id: 'cash_withdrawal', label: 'Disposición efectivo' },
   { id: 'card_payment', label: 'Pago de tarjeta' },
   { id: 'transfer', label: 'Transferencia' },
   { id: 'investment', label: 'Inversión' },
-  { id: 'withdrawal', label: 'Retiro' },
+  { id: 'withdrawal', label: 'Retiro inv.' },
   { id: 'adjustment', label: 'Ajuste' },
 ];
 
@@ -76,6 +86,7 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
   editingTransaction,
   defaultType = 'expense',
   defaultAccountId,
+  defaultCategoryId,
   onClose,
 }) => {
   const {
@@ -85,6 +96,7 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
     financeVisibleProfiles,
     profileMap,
     viewScope,
+    addAccount,
     addTransaction,
     updateTransaction,
     addCategory,
@@ -116,6 +128,13 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
     'increase'
   );
   const [adjustmentReason, setAdjustmentReason] = useState('');
+
+  // Cash withdrawal (Disposición de efectivo) optional fee + editable IVA when source is a credit card
+  const [cwHasFee, setCwHasFee] = useState<boolean>(true);
+  const [cwFeeType, setCwFeeType] = useState<'pct' | 'fixed'>('pct');
+  const [cwFeeValue, setCwFeeValue] = useState<string>('5');
+  const [cwIncludeIVA, setCwIncludeIVA] = useState<boolean>(true);
+  const [cwIvaPct, setCwIvaPct] = useState<string>('16');
 
   // Smart Credit Card Promotion state (1 Modality + Combinable Accumulable Benefits)
   const [paymentModality, setPaymentModality] = useState<PaymentModality>('one_time');
@@ -180,10 +199,48 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
   );
 
   const isCreditCardExpense = type === 'expense' && selectedAccount?.type === 'credit';
+  const isCreditCashWithdrawal =
+    type === 'cash_withdrawal' &&
+    (selectedAccount?.type === 'credit' || selectedAccount?.type === 'loan');
 
   const parsedAmountOriginal = Number(amountOriginal) || 0;
   const parsedFx = currency === 'MXN' ? 1 : Math.max(0.0001, Number(exchangeRate) || 1);
   const computedMXN = round2(parsedAmountOriginal * parsedFx);
+
+  const cashWithdrawalFeeSummary = useMemo<CashWithdrawalFeeDetails | null>(() => {
+    if (!isCreditCashWithdrawal || computedMXN <= 0) return null;
+    if (!cwHasFee) {
+      return {
+        feeType: cwFeeType,
+        feeValue: 0,
+        feeBaseMXN: 0,
+        includeIVA: cwIncludeIVA,
+        ivaPct: Math.max(0, Math.min(100, Number(cwIvaPct) || 0)),
+        ivaMXN: 0,
+        totalFeeMXN: 0,
+        totalCardChargeMXN: computedMXN,
+      };
+    }
+    const feeVal = Math.max(0, Number(cwFeeValue) || 0);
+    const ivaPctVal = Math.max(0, Math.min(100, Number(cwIvaPct) || 0));
+    const calc = calculateFeeWithIVA({
+      principalMXN: computedMXN,
+      feeType: cwFeeType,
+      feeValue: feeVal,
+      includeIVA: cwIncludeIVA,
+      ivaPct: ivaPctVal,
+    });
+    return {
+      feeType: cwFeeType,
+      feeValue: feeVal,
+      feeBaseMXN: calc.baseFeeMXN,
+      includeIVA: cwIncludeIVA,
+      ivaPct: ivaPctVal,
+      ivaMXN: calc.ivaMXN,
+      totalFeeMXN: calc.totalFeeMXN,
+      totalCardChargeMXN: round2(computedMXN + calc.totalFeeMXN),
+    };
+  }, [isCreditCashWithdrawal, computedMXN, cwHasFee, cwFeeType, cwFeeValue, cwIncludeIVA, cwIvaPct]);
 
   const activeMonths = useMemo(() => {
     const parsed = Number(termInput);
@@ -383,6 +440,21 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
     () => db.accounts.filter((a) => a.type === 'credit' || a.type === 'loan'),
     [db.accounts]
   );
+  const cashWithdrawalSourceAccounts = useMemo(
+    () =>
+      availableAccounts.filter(
+        (a) => a.type === 'debit' || a.type === 'credit' || a.type === 'loan'
+      ),
+    [availableAccounts]
+  );
+  const existingCashAccount = useMemo(
+    () =>
+      debitAccounts.find((a) => {
+        const hay = `${a.name} ${a.bank}`.toLowerCase();
+        return hay.includes('efectivo') || hay.includes('caja') || hay.includes('cash');
+      }),
+    [debitAccounts]
+  );
   const investmentAccounts = useMemo(
     () => db.accounts.filter((a) => a.type === 'investment'),
     [db.accounts]
@@ -417,7 +489,10 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
       setDate(editingTransaction.date);
       setCategoryId(editingTransaction.categoryId);
       setAccountId(editingTransaction.accountId);
-      setToAccountId(editingTransaction.toAccountId ?? '');
+      setToAccountId(
+        editingTransaction.toAccountId ??
+          (editingTransaction.type === 'cash_withdrawal' ? UNLINKED_CASH_SENTINEL : '')
+      );
       setPaymentMethod(editingTransaction.paymentMethod);
       setMerchant(editingTransaction.merchant);
       setNotes(editingTransaction.notes);
@@ -425,6 +500,21 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
       setStatus(editingTransaction.status);
       setAdjustmentDirection(editingTransaction.adjustmentDirection ?? 'increase');
       setAdjustmentReason(editingTransaction.adjustmentReason ?? editingTransaction.notes);
+
+      if (editingTransaction.cashWithdrawalFee) {
+        const cw = editingTransaction.cashWithdrawalFee;
+        setCwHasFee(cw.totalFeeMXN > 0 || cw.feeValue > 0);
+        setCwFeeType(cw.feeType);
+        setCwFeeValue(String(cw.feeValue));
+        setCwIncludeIVA(cw.includeIVA);
+        setCwIvaPct(String(cw.ivaPct));
+      } else {
+        setCwHasFee(false);
+        setCwFeeType('pct');
+        setCwFeeValue('5');
+        setCwIncludeIVA(true);
+        setCwIvaPct('16');
+      }
 
       const p = editingTransaction.promotion;
       if (p) {
@@ -561,23 +651,29 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
       setExchangeRate('1');
       setDate(today);
       setCategoryId(
-        defaultType === 'income'
-          ? 'cat-salary'
-          : defaultType === 'expense'
-            ? 'cat-groceries'
-            : defaultType === 'adjustment'
-              ? 'cat-adjustment'
-              : 'cat-internal'
+        defaultCategoryId ||
+          (defaultType === 'income'
+            ? 'cat-salary'
+            : defaultType === 'expense'
+              ? 'cat-groceries'
+              : defaultType === 'adjustment'
+                ? 'cat-adjustment'
+                : 'cat-internal')
       );
       setAccountId(defaultAccountId || db.accounts[0]?.id || rawDb.accounts[0]?.id || '');
       setToAccountId('');
-      setPaymentMethod('Tarjeta de crédito');
+      setPaymentMethod(defaultType === 'cash_withdrawal' ? 'Efectivo' : 'Tarjeta de crédito');
       setMerchant('');
       setNotes('');
       setTagsInput('');
       setStatus('confirmed');
       setAdjustmentDirection('increase');
       setAdjustmentReason('');
+      setCwHasFee(true);
+      setCwFeeType('pct');
+      setCwFeeValue('5');
+      setCwIncludeIVA(true);
+      setCwIvaPct('16');
       setPaymentModality('one_time');
       setMsiMonths(6);
       setTermInput('6');
@@ -607,7 +703,7 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
       setLinkedBankPromoId(undefined);
       setPromoLabel('');
     }
-  }, [open, editingTransaction, defaultType, defaultAccountId, db.accounts, rawDb.accounts, rawDb.profiles, activeProfile.id, viewScope]);
+  }, [open, editingTransaction, defaultType, defaultAccountId, defaultCategoryId, db.accounts, rawDb.accounts, rawDb.profiles, activeProfile.id, viewScope]);
 
   // Smart account defaults when switching transaction type on creation
   useEffect(() => {
@@ -621,6 +717,17 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
       }
       setCategoryId('cat-internal');
       setPaymentMethod('Transferencia SPEI');
+    } else if (type === 'cash_withdrawal') {
+      const validSrc = cashWithdrawalSourceAccounts.some((a) => a.id === accountId);
+      const chosenSrc = validSrc ? accountId : cashWithdrawalSourceAccounts[0]?.id ?? '';
+      if (!validSrc && chosenSrc) setAccountId(chosenSrc);
+      const preferredCash =
+        existingCashAccount && existingCashAccount.id !== chosenSrc
+          ? existingCashAccount.id
+          : AUTO_CASH_ACCOUNT_SENTINEL;
+      setToAccountId(preferredCash);
+      setCategoryId('cat-internal');
+      setPaymentMethod('Efectivo');
     } else if (type === 'investment') {
       if (debitAccounts[0]) setAccountId(debitAccounts[0].id);
       if (investmentAccounts[0]) setToAccountId(investmentAccounts[0].id);
@@ -644,7 +751,7 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
       setCategoryId('cat-adjustment');
       setPaymentMethod('Movimiento interno');
     }
-  }, [type, open, editingTransaction, debitAccounts, creditAccounts, investmentAccounts, db.accounts]);
+  }, [type, open, editingTransaction, debitAccounts, creditAccounts, investmentAccounts, cashWithdrawalSourceAccounts, existingCashAccount, db.accounts]);
 
   // Automatic pre-fill from selected credit card's Rewards Program (Cashback / Puntos / Bonificación fija)
   useEffect(() => {
@@ -782,6 +889,16 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
     ) {
       setError('Selecciona una cuenta destino diferente a la cuenta origen.');
       return;
+    }
+    if (type === 'cash_withdrawal') {
+      if (!toAccountId) {
+        setError('Selecciona el destino del efectivo.');
+        return;
+      }
+      if (toAccountId === accountId) {
+        setError('La cuenta de efectivo destino debe ser diferente a la cuenta origen.');
+        return;
+      }
     }
     if (type === 'adjustment' && !adjustmentReason.trim()) {
       setError('El motivo del ajuste es obligatorio.');
@@ -923,9 +1040,47 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
       .map((t) => t.trim())
       .filter(Boolean);
 
+    let resolvedToAccountId: string | undefined =
+      type === 'transfer' ||
+      type === 'card_payment' ||
+      type === 'investment' ||
+      type === 'withdrawal'
+        ? toAccountId
+        : undefined;
+
+    if (type === 'cash_withdrawal') {
+      if (toAccountId === AUTO_CASH_ACCOUNT_SENTINEL) {
+        if (existingCashAccount && existingCashAccount.id !== accountId) {
+          resolvedToAccountId = existingCashAccount.id;
+        } else {
+          const newCashAccount: Omit<DebitAccount, 'id' | 'createdAt'> = {
+            type: 'debit',
+            ownerId: ownerId || activeProfile.id,
+            name: 'Efectivo',
+            bank: 'Efectivo / Caja',
+            initialBalance: 0,
+            currency: 'MXN',
+            initialExchangeRate: 1,
+            openingDate: date,
+            status: 'active',
+          };
+          const createdCash = addAccount(
+            newCashAccount as Omit<Account, 'id' | 'createdAt'>
+          );
+          resolvedToAccountId = createdCash.id;
+        }
+      } else if (toAccountId === UNLINKED_CASH_SENTINEL) {
+        resolvedToAccountId = undefined;
+      } else {
+        resolvedToAccountId = toAccountId;
+      }
+    }
+
     const effectiveTags = esTransferenciaInterna
       ? Array.from(new Set([...tags, 'transferencia-interna']))
-      : tags;
+      : type === 'cash_withdrawal'
+        ? Array.from(new Set([...tags, 'disposicion-efectivo']))
+        : tags;
 
     const payload = {
       type,
@@ -939,21 +1094,22 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
       exchangeRate: parsedFx,
       amountMXN: computedMXN,
       date,
-      categoryId: categoryId || filteredCategories[0]?.id || 'cat-other-exp',
+      categoryId:
+        type === 'cash_withdrawal'
+          ? 'cat-internal'
+          : categoryId || filteredCategories[0]?.id || 'cat-other-exp',
       accountId,
-      toAccountId:
-        type === 'transfer' ||
-        type === 'card_payment' ||
-        type === 'investment' ||
-        type === 'withdrawal'
-          ? toAccountId
-          : undefined,
-      paymentMethod,
+      toAccountId: resolvedToAccountId,
+      paymentMethod: type === 'cash_withdrawal' ? 'Efectivo' : paymentMethod,
       merchant: merchant.trim(),
       notes: type === 'adjustment' ? adjustmentReason.trim() : notes.trim(),
       tags: effectiveTags,
       status,
       promotion,
+      cashWithdrawalFee:
+        type === 'cash_withdrawal' && isCreditCashWithdrawal && cashWithdrawalFeeSummary
+          ? cashWithdrawalFeeSummary
+          : undefined,
       adjustmentReason: type === 'adjustment' ? adjustmentReason.trim() : undefined,
       adjustmentDirection: type === 'adjustment' ? adjustmentDirection : undefined,
     };
@@ -963,6 +1119,7 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
         ...payload,
         id: editingTransaction.id,
         installmentPlanId: editingTransaction.installmentPlanId,
+        prepaymentPlanId: editingTransaction.prepaymentPlanId,
         createdAt: editingTransaction.createdAt,
       });
     } else {
@@ -973,7 +1130,11 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
   };
 
   const needsDestination =
-    type === 'transfer' || type === 'card_payment' || type === 'investment' || type === 'withdrawal';
+    type === 'transfer' ||
+    type === 'card_payment' ||
+    type === 'cash_withdrawal' ||
+    type === 'investment' ||
+    type === 'withdrawal';
 
   const sourceAccounts =
     esTransferenciaInterna
@@ -984,11 +1145,15 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
         ? debitAccounts.length > 0
           ? debitAccounts
           : availableAccounts
-        : type === 'withdrawal'
-          ? investmentAccounts.length > 0
-            ? investmentAccounts
+        : type === 'cash_withdrawal'
+          ? cashWithdrawalSourceAccounts.length > 0
+            ? cashWithdrawalSourceAccounts
             : availableAccounts
-          : availableAccounts;
+          : type === 'withdrawal'
+            ? investmentAccounts.length > 0
+              ? investmentAccounts
+              : availableAccounts
+            : availableAccounts;
 
   const destinationAccounts =
     esTransferenciaInterna
@@ -997,11 +1162,13 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
         : rawDb.accounts
       : type === 'card_payment'
         ? creditAccounts
-        : type === 'investment'
-          ? investmentAccounts
-          : type === 'withdrawal'
-            ? debitAccounts
-            : availableAccounts;
+        : type === 'cash_withdrawal'
+          ? debitAccounts.filter((a) => a.id !== accountId)
+          : type === 'investment'
+            ? investmentAccounts
+            : type === 'withdrawal'
+              ? debitAccounts
+              : availableAccounts;
 
   const formatAccountOption = (acc: (typeof rawDb.accounts)[number]) => {
     const ownerName = acc.ownerId ? profileMap.get(acc.ownerId)?.nombre.split(' ')[0] : undefined;
@@ -1069,6 +1236,17 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
               <span>
                 El pago de tarjeta se contabiliza como transferencia desde débito hacia la tarjeta:
                 reduce tu deuda y nunca duplica el gasto en tus reportes.
+              </span>
+            </div>
+          )}
+
+          {type === 'cash_withdrawal' && (
+            <div className="flex items-center gap-2.5 rounded-lg border border-emerald-500/25 bg-emerald-500/5 px-3.5 py-2.5 text-xs text-zinc-700 dark:text-zinc-300">
+              <Banknote className="h-4 w-4 shrink-0 text-emerald-500" />
+              <span>
+                <strong>Disposición de efectivo:</strong> retira efectivo desde una cuenta de débito
+                (traspaso directo a caja/efectivo) o desde una tarjeta de crédito (sumando capital +
+                comisión + IVA al saldo de la tarjeta y acreditando el efectivo recibido).
               </span>
             </div>
           )}
@@ -1273,17 +1451,25 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
               <label className="block text-xs font-medium text-zinc-700 dark:text-zinc-300 mb-1.5">
                 {type === 'card_payment'
                   ? 'Cuenta débito origen'
-                  : type === 'investment'
-                    ? 'Cuenta origen (Débito)'
-                    : type === 'withdrawal'
-                      ? 'Cuenta de inversión origen'
-                      : type === 'transfer'
-                        ? 'Cuenta origen'
-                        : 'Cuenta / Tarjeta'}
+                  : type === 'cash_withdrawal'
+                    ? 'Cuenta origen (Débito / Tarjeta de crédito)'
+                    : type === 'investment'
+                      ? 'Cuenta origen (Débito)'
+                      : type === 'withdrawal'
+                        ? 'Cuenta de inversión origen'
+                        : type === 'transfer'
+                          ? 'Cuenta origen'
+                          : 'Cuenta / Tarjeta'}
               </label>
               <select
                 value={accountId}
-                onChange={(e) => setAccountId(e.target.value)}
+                onChange={(e) => {
+                  const nextSrc = e.target.value;
+                  setAccountId(nextSrc);
+                  if (type === 'cash_withdrawal' && toAccountId === nextSrc) {
+                    setToAccountId(AUTO_CASH_ACCOUNT_SENTINEL);
+                  }
+                }}
                 required
                 className="w-full rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#09090B] px-3 py-2 text-sm text-zinc-900 dark:text-zinc-100 focus:border-emerald-500 focus:outline-none"
               >
@@ -1301,11 +1487,13 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
                 <label className="block text-xs font-medium text-zinc-700 dark:text-zinc-300 mb-1.5">
                   {type === 'card_payment'
                     ? 'Tarjeta de crédito o préstamo destino'
-                    : type === 'investment'
-                      ? 'Cuenta de inversión destino'
-                      : type === 'withdrawal'
-                        ? 'Cuenta débito destino'
-                        : 'Cuenta destino'}
+                    : type === 'cash_withdrawal'
+                      ? 'Destino (Efectivo / Caja)'
+                      : type === 'investment'
+                        ? 'Cuenta de inversión destino'
+                        : type === 'withdrawal'
+                          ? 'Cuenta débito destino'
+                          : 'Cuenta destino'}
                 </label>
                 <select
                   value={toAccountId}
@@ -1314,18 +1502,31 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
                   className="w-full rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#09090B] px-3 py-2 text-sm text-zinc-900 dark:text-zinc-100 focus:border-emerald-500 focus:outline-none"
                 >
                   <option value="">Selecciona destino...</option>
+                  {type === 'cash_withdrawal' && !existingCashAccount && (
+                    <option value={AUTO_CASH_ACCOUNT_SENTINEL}>
+                      Efectivo (crear cuenta de efectivo automáticamente)
+                    </option>
+                  )}
                   {destinationAccounts.map((acc) => (
                     <option key={acc.id} value={acc.id}>
                       {formatAccountOption(acc)}
                     </option>
                   ))}
+                  {type === 'cash_withdrawal' && (
+                    <option value={UNLINKED_CASH_SENTINEL}>
+                      Efectivo en mano (sin cuenta vinculada)
+                    </option>
+                  )}
                 </select>
               </div>
             ) : (
               <div>
                 <div className="flex items-center justify-between mb-1.5">
-                  <label className="text-xs font-medium text-zinc-700 dark:text-zinc-300">
-                    Categoría
+                  <label className="inline-flex items-center gap-1.5 text-xs font-medium text-zinc-700 dark:text-zinc-300">
+                    <span>Categoría</span>
+                    {categoryId === 'cat-pets' && (
+                      <PawPrint className="h-3.5 w-3.5 text-lime-600 dark:text-lime-400" />
+                    )}
                   </label>
                   <button
                     type="button"
@@ -1350,6 +1551,124 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
               </div>
             )}
           </div>
+
+          {/* Credit Card Cash Withdrawal Fee + Editable IVA Panel */}
+          {isCreditCashWithdrawal && (
+            <div className="rounded-xl border border-amber-500/30 bg-amber-500/5 p-4 space-y-3.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Calculator className="h-4 w-4 text-amber-500" />
+                  <div>
+                    <h4 className="text-xs font-semibold text-zinc-900 dark:text-zinc-100">
+                      Comisión e IVA por disposición con tarjeta de crédito
+                    </h4>
+                    <p className="text-[11px] text-zinc-500">
+                      Opcional · Se suma al saldo usado de la tarjeta sin alterar el efectivo recibido.
+                    </p>
+                  </div>
+                </div>
+                <label className="inline-flex items-center gap-2 text-xs font-medium text-zinc-800 dark:text-zinc-200 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={cwHasFee}
+                    onChange={(e) => setCwHasFee(e.target.checked)}
+                    className="h-4 w-4 rounded border-zinc-300 dark:border-zinc-700 accent-emerald-600"
+                  />
+                  <span>Cobrar comisión</span>
+                </label>
+              </div>
+
+              {cwHasFee && (
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div>
+                    <label className="block text-[11px] font-medium text-zinc-600 dark:text-zinc-400 mb-1">
+                      Tipo de comisión
+                    </label>
+                    <select
+                      value={cwFeeType}
+                      onChange={(e) => setCwFeeType(e.target.value as 'pct' | 'fixed')}
+                      className="w-full rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-[#09090B] px-2.5 py-1.5 text-xs text-zinc-900 dark:text-zinc-100"
+                    >
+                      <option value="pct">Porcentaje (%) sobre monto</option>
+                      <option value="fixed">Monto fijo ($ MXN)</option>
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block text-[11px] font-medium text-zinc-600 dark:text-zinc-400 mb-1">
+                      {cwFeeType === 'pct' ? 'Comisión (%)' : 'Comisión sin IVA ($ MXN)'}
+                    </label>
+                    <input
+                      type="number"
+                      step="0.01"
+                      min="0"
+                      value={cwFeeValue}
+                      onChange={(e) => setCwFeeValue(e.target.value)}
+                      className="w-full rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-[#09090B] px-2.5 py-1.5 font-mono text-xs tabular-nums text-zinc-900 dark:text-zinc-100"
+                    />
+                  </div>
+
+                  <div>
+                    <div className="flex items-center justify-between mb-1">
+                      <label className="text-[11px] font-medium text-zinc-600 dark:text-zinc-400">
+                        IVA (%)
+                      </label>
+                      <label className="inline-flex items-center gap-1 text-[11px] text-zinc-600 dark:text-zinc-400 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={cwIncludeIVA}
+                          onChange={(e) => setCwIncludeIVA(e.target.checked)}
+                          className="h-3.5 w-3.5 rounded accent-emerald-600"
+                        />
+                        <span>Aplicar</span>
+                      </label>
+                    </div>
+                    <input
+                      type="number"
+                      step="0.1"
+                      min="0"
+                      max="100"
+                      disabled={!cwIncludeIVA}
+                      value={cwIvaPct}
+                      onChange={(e) => setCwIvaPct(e.target.value)}
+                      className="w-full rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-[#09090B] px-2.5 py-1.5 font-mono text-xs tabular-nums text-zinc-900 dark:text-zinc-100 disabled:opacity-50"
+                    />
+                  </div>
+                </div>
+              )}
+
+              {cashWithdrawalFeeSummary && (
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-2 border-t border-amber-500/20 text-xs">
+                  <div>
+                    <span className="block text-[11px] text-zinc-500">Efectivo recibido</span>
+                    <span className="font-mono font-semibold tabular-nums text-emerald-600 dark:text-emerald-400">
+                      {formatMXN(computedMXN)}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="block text-[11px] text-zinc-500">Comisión sin IVA</span>
+                    <span className="font-mono font-medium tabular-nums text-zinc-900 dark:text-zinc-100">
+                      {formatMXN(cashWithdrawalFeeSummary.feeBaseMXN)}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="block text-[11px] text-zinc-500">
+                      IVA ({cashWithdrawalFeeSummary.includeIVA ? `${cashWithdrawalFeeSummary.ivaPct}%` : '0%'})
+                    </span>
+                    <span className="font-mono font-medium tabular-nums text-zinc-900 dark:text-zinc-100">
+                      {formatMXN(cashWithdrawalFeeSummary.ivaMXN)}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="block text-[11px] text-zinc-500">Total cargado a tarjeta</span>
+                    <span className="font-mono font-bold tabular-nums text-amber-600 dark:text-amber-400">
+                      {formatMXN(cashWithdrawalFeeSummary.totalCardChargeMXN)}
+                    </span>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
 
           {/* Inline Quick Category Creator */}
           {showNewCat && (

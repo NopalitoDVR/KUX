@@ -277,6 +277,12 @@ export function computeMonthlyCalendarDetail(
       cashImpact = -getEffectiveExpenseChargeMXN(tx);
     } else if (tx.type === 'card_payment' && debitIdSet.has(tx.accountId)) {
       cashImpact = -tx.amountMXN;
+    } else if (tx.type === 'cash_withdrawal') {
+      const fromDebit = debitIdSet.has(tx.accountId);
+      const toDebit = Boolean(tx.toAccountId && debitIdSet.has(tx.toAccountId));
+      if (!fromDebit && toDebit) cashImpact = tx.amountMXN;
+      else if (fromDebit && !toDebit) cashImpact = -tx.amountMXN;
+      else cashImpact = 0;
     } else if (tx.type === 'investment' && debitIdSet.has(tx.accountId)) {
       cashImpact = -tx.amountMXN;
     } else if (tx.type === 'withdrawal' && tx.toAccountId && debitIdSet.has(tx.toAccountId)) {
@@ -292,12 +298,17 @@ export function computeMonthlyCalendarDetail(
             ? 'investment'
             : 'expense';
 
+    const feeNote =
+      tx.type === 'cash_withdrawal' && tx.cashWithdrawalFee && tx.cashWithdrawalFee.totalFeeMXN > 0
+        ? ` · Cargo tarjeta ${formatMXN(tx.cashWithdrawalFee.totalCardChargeMXN)}`
+        : '';
+
     pushEvent(day, {
       id: `tx_${tx.id}`,
       date: tx.date,
       day,
       title: tx.description,
-      subtitle: `${srcName}${tx.merchant ? ` · ${tx.merchant}` : ''}`,
+      subtitle: `${srcName}${tx.merchant ? ` · ${tx.merchant}` : ''}${feeNote}`,
       kind,
       amountMXN: tx.amountMXN,
       cashflowImpactMXN: round2(cashImpact),

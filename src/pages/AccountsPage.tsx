@@ -9,6 +9,7 @@ import {
   Trash2,
   SlidersHorizontal,
   ArrowRightLeft,
+  Sparkles,
 } from 'lucide-react';
 import {
   Account,
@@ -28,6 +29,8 @@ interface AccountsPageProps {
   onEditAccount: (account: Account) => void;
   onDeleteAccount: (account: Account) => void;
   onPayCard: (summary: CreditCardSummary) => void;
+  onPrepayPromo?: (cardId: string) => void;
+  onCashWithdrawal?: (accountId?: string) => void;
   onPayLoan?: (loan: LoanAccount) => void;
   onAdjustAccount: (account: Account) => void;
 }
@@ -60,6 +63,8 @@ export const AccountsPage: React.FC<AccountsPageProps> = ({
   onEditAccount,
   onDeleteAccount,
   onPayCard,
+  onPrepayPromo,
+  onCashWithdrawal,
   onPayLoan,
   onAdjustAccount,
 }) => {
@@ -135,14 +140,26 @@ export const AccountsPage: React.FC<AccountsPageProps> = ({
           ))}
         </div>
 
-        <button
-          type="button"
-          onClick={() => onNewAccount(filterType === 'all' ? 'debit' : filterType)}
-          className="inline-flex items-center gap-1.5 rounded-lg kux-btn-primary px-4 py-2 text-xs font-medium transition-colors whitespace-nowrap shrink-0"
-        >
-          <Plus className="h-3.5 w-3.5" />
-          Nueva cuenta o crédito
-        </button>
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {onCashWithdrawal && (debitAccounts.length > 0 || creditSummaries.length > 0) && (
+            <button
+              type="button"
+              onClick={() => onCashWithdrawal()}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-[#121215] px-3 py-2 text-xs font-medium text-zinc-800 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition-colors whitespace-nowrap"
+            >
+              <Banknote className="h-3.5 w-3.5 text-emerald-500" />
+              Disponer efectivo
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => onNewAccount(filterType === 'all' ? 'debit' : filterType)}
+            className="inline-flex items-center gap-1.5 rounded-lg kux-btn-primary px-4 py-2 text-xs font-medium transition-colors whitespace-nowrap"
+          >
+            <Plus className="h-3.5 w-3.5" />
+            Nueva cuenta o crédito
+          </button>
+        </div>
       </div>
 
       {/* Summary Strip */}
@@ -327,7 +344,7 @@ export const AccountsPage: React.FC<AccountsPageProps> = ({
                         </div>
                       )}
                     </div>
-                    <div className="flex items-center gap-1 shrink-0">
+                    <div className="flex flex-wrap items-center gap-1 shrink-0">
                       <button
                         type="button"
                         onClick={() => onPayCard(cs)}
@@ -336,6 +353,28 @@ export const AccountsPage: React.FC<AccountsPageProps> = ({
                         <ArrowRightLeft className="h-3.5 w-3.5" />
                         Pagar tarjeta
                       </button>
+                      {onPrepayPromo && cs.activePlansCount > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => onPrepayPromo(cs.card.id)}
+                          title="Abonar o liquidar una promoción / MSI de esta tarjeta"
+                          className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-2.5 py-1.5 text-xs font-medium text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20 whitespace-nowrap"
+                        >
+                          <Sparkles className="h-3.5 w-3.5" />
+                          Abonar / Liquidar promo
+                        </button>
+                      )}
+                      {onCashWithdrawal && (
+                        <button
+                          type="button"
+                          onClick={() => onCashWithdrawal(cs.card.id)}
+                          title="Disponer efectivo desde esta tarjeta"
+                          aria-label="Disponer efectivo desde esta tarjeta"
+                          className="rounded-lg p-1.5 text-zinc-500 hover:bg-zinc-100 dark:hover:bg-zinc-800 hover:text-emerald-600 dark:hover:text-emerald-400"
+                        >
+                          <Banknote className="h-4 w-4" />
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() => onAdjustAccount(cs.card)}
@@ -651,6 +690,18 @@ export const AccountsPage: React.FC<AccountsPageProps> = ({
                       </td>
                       <td className="px-4 py-3 text-right">
                         <div className="inline-flex items-center gap-1">
+                          {onCashWithdrawal && (
+                            <button
+                              type="button"
+                              onClick={() => onCashWithdrawal(acc.id)}
+                              title="Disponer efectivo desde esta cuenta"
+                              aria-label="Disponer efectivo desde esta cuenta"
+                              className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-emerald-700 dark:text-emerald-400 hover:bg-emerald-500/10 whitespace-nowrap"
+                            >
+                              <Banknote className="h-3.5 w-3.5" />
+                              <span className="hidden sm:inline">Efectivo</span>
+                            </button>
+                          )}
                           <button
                             type="button"
                             onClick={() => onAdjustAccount(acc)}
