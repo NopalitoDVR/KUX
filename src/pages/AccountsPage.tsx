@@ -256,7 +256,7 @@ export const AccountsPage: React.FC<AccountsPageProps> = ({
               return (
                 <div
                   key={cs.card.id}
-                  className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#121215] p-5 space-y-4"
+                  className="min-w-0 rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#121215] p-5 space-y-4"
                 >
                   {/* Card Header */}
                   <div className="flex flex-wrap items-start justify-between gap-3">
@@ -344,13 +344,13 @@ export const AccountsPage: React.FC<AccountsPageProps> = ({
                         </div>
                       )}
                     </div>
-                    <div className="flex flex-wrap items-center gap-1 shrink-0">
+                    <div className="flex w-full sm:w-auto max-w-full flex-wrap items-center gap-1.5">
                       <button
                         type="button"
                         onClick={() => onPayCard(cs)}
                         className="inline-flex items-center gap-1 rounded-lg kux-btn-primary px-3 py-1.5 text-xs font-medium whitespace-nowrap"
                       >
-                        <ArrowRightLeft className="h-3.5 w-3.5" />
+                        <ArrowRightLeft className="h-3.5 w-3.5 shrink-0" />
                         Pagar tarjeta
                       </button>
                       {onPrepayPromo && cs.activePlansCount > 0 && (
@@ -360,48 +360,50 @@ export const AccountsPage: React.FC<AccountsPageProps> = ({
                           title="Abonar o liquidar una promoción / MSI de esta tarjeta"
                           className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-2.5 py-1.5 text-xs font-medium text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20 whitespace-nowrap"
                         >
-                          <Sparkles className="h-3.5 w-3.5" />
+                          <Sparkles className="h-3.5 w-3.5 shrink-0" />
                           Abonar / Liquidar promo
                         </button>
                       )}
-                      {onCashWithdrawal && (
+                      <div className="inline-flex items-center gap-1">
+                        {onCashWithdrawal && (
+                          <button
+                            type="button"
+                            onClick={() => onCashWithdrawal(cs.card.id)}
+                            title="Disponer efectivo desde esta tarjeta"
+                            aria-label="Disponer efectivo desde esta tarjeta"
+                            className="rounded-lg p-1.5 text-zinc-500 hover:bg-zinc-100 dark:hover:bg-zinc-800 hover:text-emerald-600 dark:hover:text-emerald-400"
+                          >
+                            <Banknote className="h-4 w-4" />
+                          </button>
+                        )}
                         <button
                           type="button"
-                          onClick={() => onCashWithdrawal(cs.card.id)}
-                          title="Disponer efectivo desde esta tarjeta"
-                          aria-label="Disponer efectivo desde esta tarjeta"
-                          className="rounded-lg p-1.5 text-zinc-500 hover:bg-zinc-100 dark:hover:bg-zinc-800 hover:text-emerald-600 dark:hover:text-emerald-400"
+                          onClick={() => onAdjustAccount(cs.card)}
+                          title="Registrar ajuste auditado"
+                          aria-label="Registrar ajuste auditado"
+                          className="rounded-lg p-1.5 text-zinc-500 hover:bg-zinc-100 dark:hover:bg-zinc-800 hover:text-zinc-900 dark:hover:text-zinc-100"
                         >
-                          <Banknote className="h-4 w-4" />
+                          <SlidersHorizontal className="h-4 w-4" />
                         </button>
-                      )}
-                      <button
-                        type="button"
-                        onClick={() => onAdjustAccount(cs.card)}
-                        title="Registrar ajuste auditado"
-                        aria-label="Registrar ajuste auditado"
-                        className="rounded-lg p-1.5 text-zinc-500 hover:bg-zinc-100 dark:hover:bg-zinc-800 hover:text-zinc-900 dark:hover:text-zinc-100"
-                      >
-                        <SlidersHorizontal className="h-4 w-4" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => onEditAccount(cs.card)}
-                        title="Editar tarjeta"
-                        aria-label="Editar tarjeta"
-                        className="rounded-lg p-1.5 text-zinc-500 hover:bg-zinc-100 dark:hover:bg-zinc-800 hover:text-zinc-900 dark:hover:text-zinc-100"
-                      >
-                        <Edit3 className="h-4 w-4" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => onDeleteAccount(cs.card)}
-                        title="Eliminar tarjeta"
-                        aria-label="Eliminar tarjeta"
-                        className="rounded-lg p-1.5 text-zinc-500 hover:bg-red-500/10 hover:text-red-600 dark:hover:text-red-400"
-                      >
-                        <Trash2 className="h-4 w-4" />
-                      </button>
+                        <button
+                          type="button"
+                          onClick={() => onEditAccount(cs.card)}
+                          title="Editar tarjeta"
+                          aria-label="Editar tarjeta"
+                          className="rounded-lg p-1.5 text-zinc-500 hover:bg-zinc-100 dark:hover:bg-zinc-800 hover:text-zinc-900 dark:hover:text-zinc-100"
+                        >
+                          <Edit3 className="h-4 w-4" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onDeleteAccount(cs.card)}
+                          title="Eliminar tarjeta"
+                          aria-label="Eliminar tarjeta"
+                          className="rounded-lg p-1.5 text-zinc-500 hover:bg-red-500/10 hover:text-red-600 dark:hover:text-red-400"
+                        >
+                          <Trash2 className="h-4 w-4" />
+                        </button>
+                      </div>
                     </div>
                   </div>
 
