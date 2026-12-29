@@ -732,6 +732,18 @@ export function computeMonthlyStackedInstallments(
   });
 }
 
+export interface AnnualFeeInstallmentScheduleEntry {
+  installmentNumber: number;
+  totalInstallments: number;
+  subtotalPartMXN: number;
+  ivaPartMXN: number;
+  amountMXN: number;
+  statementCutoffDate: string;
+  statementDueDate: string;
+  statementCutoffLabel: string;
+  paymentMonthLabel: string;
+}
+
 export interface ActiveCycleAnnualFeeInfo {
   chargeDate: string; // YYYY-MM-DD
   billingYear: number;
@@ -750,6 +762,17 @@ export interface ActiveCycleAnnualFeeInfo {
   affectsCurrentPNGI: boolean;
   /** Alias for affectsUsedBalance for compatibility */
   affectsCurrentStatement: boolean;
+  /** Exact amount currently added to used card balance (full total for standard; remaining cuotas for deferred) */
+  usedBalanceImpactMXN: number;
+  /** Exact amount currently due in the closed cutoff's PNGI (0 if post-cutoff or exempt; cuota k if deferred) */
+  currentStatementDueMXN: number;
+  /** True when "Simular diferimiento de subtotal (IVA en 1er corte)" is active */
+  isDeferredSubtotal: boolean;
+  deferSubtotalMonths: number;
+  /** Active installment schedule when deferred (empty if standard) */
+  deferredSchedule: AnnualFeeInstallmentScheduleEntry[];
+  /** Current installment demanded in the closed cutoff's PNGI, if any */
+  activeInstallment: AnnualFeeInstallmentScheduleEntry | null;
   /** Cutoff date of the statement this annual fee enters (YYYY-MM-DD) */
   statementCutoffDate: string;
   /** Payment due date of that statement (YYYY-MM-DD) */
@@ -812,16 +835,73 @@ function computeAnnualFeeStatementCycle(
 }
 
 /**
+ * Builds the penny-exact installment schedule for a deferred annual fee:
+ * - 100% of IVA is charged in the 1st applicable cutoff statement.
+ * - Subtotal (without IVA) is divided evenly across `months` installments,
+ *   with any penny rounding difference absorbed into the final installment.
+ */
+export function buildAnnualFeeDeferredSchedule(params: {
+  baseMXN: number;
+  ivaMXN: number;
+  months: number;
+  firstCutoffDate: string;
+  cutoffDay: number;
+  paymentDueDay: number;
+}): AnnualFeeInstallmentScheduleEntry[] {
+  const base = Math.max(0, round2(params.baseMXN));
+  const iva = Math.max(0, round2(params.ivaMXN));
+  const totalInstallments = Math.max(1, Math.min(36, Math.round(params.months || 1)));
+  const [scY, scM] = params.firstCutoffDate.split('-').map(Number);
+  const safeCutoff = Math.max(1, Math.min(31, params.cutoffDay || 15));
+  const safeDue = Math.max(1, Math.min(31, params.paymentDueDay || 5));
+
+  const perInstallmentBase = round2(base / totalInstallments);
+  let remainingBase = base;
+  const entries: AnnualFeeInstallmentScheduleEntry[] = [];
+
+  for (let i = 1; i <= totalInstallments; i++) {
+    const isFirst = i === 1;
+    const isLast = i === totalInstallments;
+    const subtotalPartMXN = isLast ? round2(remainingBase) : perInstallmentBase;
+    remainingBase = round2(remainingBase - subtotalPartMXN);
+    const ivaPartMXN = isFirst ? iva : 0;
+    const amountMXN = round2(subtotalPartMXN + ivaPartMXN);
+
+    const cutISO = makeClampedAnnualISO(scY, scM + (i - 1), safeCutoff);
+    const [cutY, cutM, cutD] = cutISO.split('-').map(Number);
+    const dueISO =
+      safeDue >= safeCutoff
+        ? makeClampedAnnualISO(cutY, cutM, safeDue)
+        : makeClampedAnnualISO(cutY, cutM + 1, safeDue);
+    const [, dueM] = dueISO.split('-').map(Number);
+
+    entries.push({
+      installmentNumber: i,
+      totalInstallments,
+      subtotalPartMXN,
+      ivaPartMXN,
+      amountMXN,
+      statementCutoffDate: cutISO,
+      statementDueDate: dueISO,
+      statementCutoffLabel: `${cutD} ${MONTHS_SHORT_ES[Math.max(0, Math.min(11, cutM - 1))]}`,
+      paymentMonthLabel: MONTHS_FULL_ES[Math.max(0, Math.min(11, dueM - 1))],
+    });
+  }
+
+  return entries;
+}
+
+/**
  * Evaluates a credit card's annual fee (with IVA) against the card's cutoff and payment due dates:
- * - If not marked as 'exempt' and already billed within the active/unpaid statement window
- *   (chargeDate <= referenceDate <= statementDueDate):
- *   - Always sums into the card's total used balance (`affectsUsedBalance = true`).
- *   - If billed AFTER the last closed cutoff (`chargeDate > lastCutoffDate`), it is classified as
- *     post-cutoff (`isPostCutoff = true`, `affectsCurrentPNGI = false`) so it rolls into the next
- *     cutoff statement instead of inflating the closed cutoff's PNGI.
- *   - If billed ON OR BEFORE the last closed cutoff (`chargeDate <= lastCutoffDate`), it enters
- *     both used balance and the closed cutoff's PNGI (`affectsCurrentPNGI = true`).
- * - If marked as 'exempt', it does not affect balance or PNGI.
+ * - Standard mode (`deferSubtotalEnabled` falsy — default):
+ *   - Full total with IVA enters the statement cycle corresponding to chargeDate (or excluded if 'exempt').
+ *   - If billed AFTER last closed cutoff (`chargeDate > lastCutoffDate`), adds to used balance as post-cutoff
+ *     without inflating the already-closed cutoff's PNGI.
+ * - Deferred subtotal simulation mode (`deferSubtotalEnabled === true`):
+ *   - 100% of IVA is required in the 1st applicable cutoff; subtotal without IVA is split across N monthly
+ *     installments (penny-adjusted on final installment).
+ *   - Used balance reflects remaining unpaid installments; closed-cutoff PNGI reflects only the installment
+ *     due for that cutoff (cuota 1 + IVA on 1st cutoff, cuota k on subsequent cutoffs).
  */
 export function getActiveCycleAnnualFee(
   card: CreditAccount,
@@ -843,26 +923,97 @@ export function getActiveCycleAnnualFee(
 
   const chargeMonth = Math.max(1, Math.min(12, Math.round(af.chargeMonth || 1)));
   const chargeDay = Math.max(1, Math.min(31, Math.round(af.chargeDay || cutoffDay)));
+  const baseMXN = round2(af.amountWithoutIVAMXN);
+  const ivaMXN = round2(af.ivaMXN);
+  const ivaPct = af.includeIVA ? af.ivaPct : 0;
+  const totalMXN = round2(af.totalWithIVAMXN);
 
-  // Check candidate years (current year and previous year for Dec -> Jan cross-year billing)
-  const candidateYears = [refYear, refYear - 1];
+  const isDeferredSubtotal = Boolean(af.deferSubtotalEnabled);
+  const deferSubtotalMonths = isDeferredSubtotal
+    ? Math.max(1, Math.min(36, Math.round(af.deferSubtotalMonths || 3)))
+    : 1;
+
+  // Check candidate years (current year and previous year for cross-year billing / deferred installments)
+  const candidateYears = isDeferredSubtotal ? [refYear, refYear - 1, refYear - 2] : [refYear, refYear - 1];
   for (const billingYear of candidateYears) {
     const chargeDate = makeClampedAnnualISO(billingYear, chargeMonth, chargeDay);
     const cycle = computeAnnualFeeStatementCycle(chargeDate, cutoffDay, paymentDueDay);
-    if (chargeDate <= referenceDate && referenceDate <= cycle.statementDueDate) {
+    const deferredSchedule = isDeferredSubtotal
+      ? buildAnnualFeeDeferredSchedule({
+          baseMXN,
+          ivaMXN,
+          months: deferSubtotalMonths,
+          firstCutoffDate: cycle.statementCutoffDate,
+          cutoffDay,
+          paymentDueDay,
+        })
+      : [];
+
+    const windowEndDate = isDeferredSubtotal
+      ? deferredSchedule[deferredSchedule.length - 1]?.statementDueDate ?? cycle.statementDueDate
+      : cycle.statementDueDate;
+
+    if (chargeDate <= referenceDate && referenceDate <= windowEndDate) {
       const rawStatus: AnnualFeeCycleStatus = af.settledYears?.[String(billingYear)] ?? 'pending';
       const isExempt = rawStatus === 'exempt';
-      const isPostCutoff = chargeDate > lastCutoffDate;
-      const affectsUsedBalance = !isExempt;
-      const affectsCurrentPNGI = !isExempt && !isPostCutoff;
+
+      if (!isDeferredSubtotal) {
+        const isPostCutoff = chargeDate > lastCutoffDate;
+        const affectsUsedBalance = !isExempt;
+        const affectsCurrentPNGI = !isExempt && !isPostCutoff;
+        const usedBalanceImpactMXN = affectsUsedBalance ? totalMXN : 0;
+        const currentStatementDueMXN = affectsCurrentPNGI ? totalMXN : 0;
+
+        return {
+          chargeDate,
+          billingYear,
+          baseMXN,
+          ivaMXN,
+          ivaPct,
+          totalMXN,
+          status: isExempt ? 'exempt' : 'pending',
+          isExempt,
+          isBilledInActiveCycle: true,
+          isPostCutoff,
+          affectsUsedBalance,
+          affectsCurrentPNGI,
+          affectsCurrentStatement: affectsUsedBalance,
+          usedBalanceImpactMXN,
+          currentStatementDueMXN,
+          isDeferredSubtotal: false,
+          deferSubtotalMonths: 1,
+          deferredSchedule: [],
+          activeInstallment: null,
+          ...cycle,
+        };
+      }
+
+      // Deferred subtotal mode
+      const unpaidEntries = deferredSchedule.filter((e) => e.statementDueDate >= referenceDate);
+      const remainingTotalMXN = round2(unpaidEntries.reduce((s, e) => s + e.amountMXN, 0));
+      const activeInstallment =
+        unpaidEntries.find((e) => e.statementCutoffDate <= lastCutoffDate) ?? null;
+
+      const isPostCutoff = chargeDate > lastCutoffDate && !activeInstallment;
+      const affectsUsedBalance = !isExempt && remainingTotalMXN > 0;
+      const affectsCurrentPNGI = !isExempt && Boolean(activeInstallment);
+      const usedBalanceImpactMXN = affectsUsedBalance ? remainingTotalMXN : 0;
+      const currentStatementDueMXN =
+        affectsCurrentPNGI && activeInstallment ? activeInstallment.amountMXN : 0;
+
+      const firstEntry = deferredSchedule[0];
+      const deferredSummaryLabel =
+        firstEntry && deferSubtotalMonths > 1
+          ? `1er corte ${firstEntry.statementCutoffLabel} (${firstEntry.paymentMonthLabel}) · ${deferSubtotalMonths} cuotas`
+          : cycle.cycleSummaryLabel;
 
       return {
         chargeDate,
         billingYear,
-        baseMXN: round2(af.amountWithoutIVAMXN),
-        ivaMXN: round2(af.ivaMXN),
-        ivaPct: af.includeIVA ? af.ivaPct : 0,
-        totalMXN: round2(af.totalWithIVAMXN),
+        baseMXN,
+        ivaMXN,
+        ivaPct,
+        totalMXN,
         status: isExempt ? 'exempt' : 'pending',
         isExempt,
         isBilledInActiveCycle: true,
@@ -870,7 +1021,14 @@ export function getActiveCycleAnnualFee(
         affectsUsedBalance,
         affectsCurrentPNGI,
         affectsCurrentStatement: affectsUsedBalance,
+        usedBalanceImpactMXN,
+        currentStatementDueMXN,
+        isDeferredSubtotal: true,
+        deferSubtotalMonths,
+        deferredSchedule,
+        activeInstallment,
         ...cycle,
+        cycleSummaryLabel: deferredSummaryLabel,
       };
     }
   }
@@ -882,14 +1040,29 @@ export function getActiveCycleAnnualFee(
   const nextCycle = computeAnnualFeeStatementCycle(nextChargeDate, cutoffDay, paymentDueDay);
   const nextRawStatus: AnnualFeeCycleStatus = af.settledYears?.[String(nextBillingYear)] ?? 'pending';
   const nextIsExempt = nextRawStatus === 'exempt';
+  const nextDeferredSchedule = isDeferredSubtotal
+    ? buildAnnualFeeDeferredSchedule({
+        baseMXN,
+        ivaMXN,
+        months: deferSubtotalMonths,
+        firstCutoffDate: nextCycle.statementCutoffDate,
+        cutoffDay,
+        paymentDueDay,
+      })
+    : [];
+  const nextFirstEntry = nextDeferredSchedule[0];
+  const nextCycleSummary =
+    isDeferredSubtotal && nextFirstEntry && deferSubtotalMonths > 1
+      ? `1er corte ${nextFirstEntry.statementCutoffLabel} (${nextFirstEntry.paymentMonthLabel}) · ${deferSubtotalMonths} cuotas`
+      : nextCycle.cycleSummaryLabel;
 
   return {
     chargeDate: nextChargeDate,
     billingYear: nextBillingYear,
-    baseMXN: round2(af.amountWithoutIVAMXN),
-    ivaMXN: round2(af.ivaMXN),
-    ivaPct: af.includeIVA ? af.ivaPct : 0,
-    totalMXN: round2(af.totalWithIVAMXN),
+    baseMXN,
+    ivaMXN,
+    ivaPct,
+    totalMXN,
     status: nextIsExempt ? 'exempt' : 'pending',
     isExempt: nextIsExempt,
     isBilledInActiveCycle: false,
@@ -897,12 +1070,22 @@ export function getActiveCycleAnnualFee(
     affectsUsedBalance: false,
     affectsCurrentPNGI: false,
     affectsCurrentStatement: false,
+    usedBalanceImpactMXN: 0,
+    currentStatementDueMXN: 0,
+    isDeferredSubtotal,
+    deferSubtotalMonths,
+    deferredSchedule: nextDeferredSchedule,
+    activeInstallment: null,
     ...nextCycle,
+    cycleSummaryLabel: nextCycleSummary,
   };
 }
 
 /**
- * Helper to compute credit card annual fee for a specific month (1..12) and optional year.
+ * Helper to compute credit card annual fee charge(s) for a specific month (1..12) and optional year.
+ * - Standard mode: returns the full total with IVA on `chargeMonth`.
+ * - Deferred subtotal mode: returns the exact installment due in that calendar month (with 100% IVA
+ *   on installment 1 and subtotal/N on installments 1..N, penny-adjusted on installment N).
  */
 export function getCreditCardAnnualFeeForMonth(
   card: CreditAccount,
@@ -916,28 +1099,83 @@ export function getCreditCardAnnualFeeForMonth(
   day: number;
   status: AnnualFeeCycleStatus;
   cycleSummaryLabel: string;
+  isDeferredSubtotal: boolean;
+  installmentNumber?: number;
+  totalInstallments?: number;
 } | null {
   const af = card.annualFee;
   if (!af || !af.enabled || af.totalWithIVAMXN <= 0) return null;
-  if (af.chargeMonth !== month1to12) return null;
+
   const cutoffDay = Math.max(1, Math.min(31, card.cutoffDay || 15));
   const paymentDueDay = Math.max(1, Math.min(31, card.paymentDueDay || 5));
+  const chargeMonth = Math.max(1, Math.min(12, Math.round(af.chargeMonth || 1)));
   const day = Math.max(1, Math.min(31, Math.round(af.chargeDay || cutoffDay)));
-  const rawStatus: AnnualFeeCycleStatus =
-    year !== undefined ? af.settledYears?.[String(year)] ?? 'pending' : 'pending';
-  const status: AnnualFeeCycleStatus = rawStatus === 'exempt' ? 'exempt' : 'pending';
   const refYear = year ?? Number(getTodayISO().slice(0, 4));
-  const chargeISO = makeClampedAnnualISO(refYear, month1to12, day);
-  const cycle = computeAnnualFeeStatementCycle(chargeISO, cutoffDay, paymentDueDay);
 
-  return {
-    totalMXN: round2(af.totalWithIVAMXN),
-    baseMXN: round2(af.amountWithoutIVAMXN),
-    ivaMXN: round2(af.ivaMXN),
-    ivaPct: af.includeIVA ? af.ivaPct : 0,
-    day,
-    status,
-    cycleSummaryLabel: cycle.cycleSummaryLabel,
-  };
+  // Standard banking rule (toggle OFF — default)
+  if (!af.deferSubtotalEnabled) {
+    if (chargeMonth !== month1to12) return null;
+    const rawStatus: AnnualFeeCycleStatus =
+      year !== undefined ? af.settledYears?.[String(year)] ?? 'pending' : 'pending';
+    const status: AnnualFeeCycleStatus = rawStatus === 'exempt' ? 'exempt' : 'pending';
+    const chargeISO = makeClampedAnnualISO(refYear, month1to12, day);
+    const cycle = computeAnnualFeeStatementCycle(chargeISO, cutoffDay, paymentDueDay);
+
+    return {
+      totalMXN: round2(af.totalWithIVAMXN),
+      baseMXN: round2(af.amountWithoutIVAMXN),
+      ivaMXN: round2(af.ivaMXN),
+      ivaPct: af.includeIVA ? af.ivaPct : 0,
+      day,
+      status,
+      cycleSummaryLabel: cycle.cycleSummaryLabel,
+      isDeferredSubtotal: false,
+    };
+  }
+
+  // Deferred subtotal simulation mode (toggle ON): check billingYear = refYear, refYear - 1, refYear - 2
+  const months = Math.max(1, Math.min(36, Math.round(af.deferSubtotalMonths || 3)));
+  const targetYM = `${refYear}-${String(month1to12).padStart(2, '0')}`;
+  const candidateYears = [refYear, refYear - 1, refYear - 2];
+
+  for (const billingYear of candidateYears) {
+    const chargeISO = makeClampedAnnualISO(billingYear, chargeMonth, day);
+    const cycle = computeAnnualFeeStatementCycle(chargeISO, cutoffDay, paymentDueDay);
+    const schedule = buildAnnualFeeDeferredSchedule({
+      baseMXN: af.amountWithoutIVAMXN,
+      ivaMXN: af.ivaMXN,
+      months,
+      firstCutoffDate: cycle.statementCutoffDate,
+      cutoffDay,
+      paymentDueDay,
+    });
+
+    const hit = schedule.find((e) => e.statementDueDate.startsWith(targetYM));
+    if (hit) {
+      const rawStatus: AnnualFeeCycleStatus =
+        year !== undefined ? af.settledYears?.[String(billingYear)] ?? 'pending' : 'pending';
+      const status: AnnualFeeCycleStatus = rawStatus === 'exempt' ? 'exempt' : 'pending';
+      const dueDay = Number(hit.statementDueDate.slice(8, 10)) || paymentDueDay;
+      const summaryLabel =
+        hit.installmentNumber === 1 && hit.ivaPartMXN > 0
+          ? `Cuota 1/${hit.totalInstallments} (Subtotal + IVA 100%) · Corte ${hit.statementCutoffLabel}`
+          : `Cuota ${hit.installmentNumber}/${hit.totalInstallments} (Subtotal diferido) · Corte ${hit.statementCutoffLabel}`;
+
+      return {
+        totalMXN: hit.amountMXN,
+        baseMXN: hit.subtotalPartMXN,
+        ivaMXN: hit.ivaPartMXN,
+        ivaPct: hit.ivaPartMXN > 0 && af.includeIVA ? af.ivaPct : 0,
+        day: dueDay,
+        status,
+        cycleSummaryLabel: summaryLabel,
+        isDeferredSubtotal: true,
+        installmentNumber: hit.installmentNumber,
+        totalInstallments: hit.totalInstallments,
+      };
+    }
+  }
+
+  return null;
 }
 

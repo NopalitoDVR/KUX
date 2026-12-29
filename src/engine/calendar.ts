@@ -218,19 +218,25 @@ export function computeMonthlyCalendarDetail(
     const af = getCreditCardAnnualFeeForMonth(acc, month1to12, year);
     if (af && af.status !== 'exempt') {
       const afDay = Math.min(af.day, totalDays);
+      const isDeferred = Boolean(af.isDeferredSubtotal && af.totalInstallments && af.installmentNumber);
       pushEvent(afDay, {
         id: `af_${acc.id}_${ymPrefix}`,
         date: formatISOParts(year, month1to12, afDay),
         day: afDay,
-        title: `Anualidad tarjeta · ${acc.name}`,
-        subtitle:
-          af.ivaMXN > 0
+        title: isDeferred
+          ? `Anualidad diferida (${af.installmentNumber}/${af.totalInstallments}) · ${acc.name}`
+          : `Anualidad tarjeta · ${acc.name}`,
+        subtitle: isDeferred
+          ? af.ivaMXN > 0
+            ? `${acc.bank} · Subtotal ${formatMXN(af.baseMXN)} + IVA (${af.ivaPct}%) ${formatMXN(af.ivaMXN)} en 1er corte · ${af.cycleSummaryLabel}`
+            : `${acc.bank} · Cuota subtotal ${formatMXN(af.baseMXN)} · ${af.cycleSummaryLabel}`
+          : af.ivaMXN > 0
             ? `${acc.bank} · Base ${formatMXN(af.baseMXN)} + IVA (${af.ivaPct}%) ${formatMXN(af.ivaMXN)} · ${af.cycleSummaryLabel}`
             : `${acc.bank} · ${af.cycleSummaryLabel}`,
         kind: 'annual_fee',
         amountMXN: af.totalMXN,
         cashflowImpactMXN: 0, // charged to card
-        statusLabel: 'Anualidad',
+        statusLabel: isDeferred ? `Anualidad ${af.installmentNumber}/${af.totalInstallments}` : 'Anualidad',
       });
     }
   }

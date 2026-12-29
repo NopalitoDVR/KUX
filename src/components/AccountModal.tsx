@@ -113,6 +113,8 @@ export const AccountModal: React.FC<AccountModalProps> = ({
   const [annualFeeSettledYears, setAnnualFeeSettledYears] = useState<
     Record<string, AnnualFeeCycleStatus>
   >({});
+  const [annualFeeDeferEnabled, setAnnualFeeDeferEnabled] = useState(false);
+  const [annualFeeDeferMonths, setAnnualFeeDeferMonths] = useState('3');
 
   // Optional existing/historical movements & active promotions on Credit Cards
   const [initialMsiDrafts, setInitialMsiDrafts] = useState<InitialMsiDraft[]>([]);
@@ -162,6 +164,8 @@ export const AccountModal: React.FC<AccountModalProps> = ({
     setTermInputs({});
     setPaidInputs({});
     setAnnualFeeSettledYears({});
+    setAnnualFeeDeferEnabled(false);
+    setAnnualFeeDeferMonths('3');
 
     if (editingAccount) {
       setType(editingAccount.type);
@@ -208,6 +212,8 @@ export const AccountModal: React.FC<AccountModalProps> = ({
           setAnnualFeeMonth(String(af.chargeMonth || 1));
           setAnnualFeeDay(af.chargeDay ? String(af.chargeDay) : '');
           setAnnualFeeSettledYears(af.settledYears ? { ...af.settledYears } : {});
+          setAnnualFeeDeferEnabled(Boolean(af.deferSubtotalEnabled));
+          setAnnualFeeDeferMonths(String(af.deferSubtotalMonths && af.deferSubtotalMonths > 0 ? af.deferSubtotalMonths : 3));
         } else {
           setAnnualFeeEnabled(false);
           setAnnualFeeSectionOpen(false);
@@ -217,6 +223,8 @@ export const AccountModal: React.FC<AccountModalProps> = ({
           setAnnualFeeMonth('1');
           setAnnualFeeDay('');
           setAnnualFeeSettledYears({});
+          setAnnualFeeDeferEnabled(false);
+          setAnnualFeeDeferMonths('3');
         }
 
         // Hydrate ALL active installment plans & credit card expense movements for editing
@@ -447,6 +455,8 @@ export const AccountModal: React.FC<AccountModalProps> = ({
       setAnnualFeeMonth('1');
       setAnnualFeeDay('');
       setAnnualFeeSettledYears({});
+      setAnnualFeeDeferEnabled(false);
+      setAnnualFeeDeferMonths('3');
       setHistoricalIncludeInBalance(true);
       setLoanFrequency('monthly');
       setInitialBalance('0');
@@ -515,6 +525,11 @@ export const AccountModal: React.FC<AccountModalProps> = ({
     });
   }, [annualFeeAmount, annualFeeIncludeIVA, annualFeeIvaPct]);
 
+  const parsedAnnualFeeDeferMonths = Math.max(
+    1,
+    Math.min(36, Math.round(Number(annualFeeDeferMonths) || 3))
+  );
+
   const activeAnnualFeePreview = useMemo(() => {
     if (type !== 'credit' || !annualFeeEnabled || annualFeeBreakdown.baseFeeMXN <= 0) return null;
     const previewCard: CreditAccount = {
@@ -544,6 +559,8 @@ export const AccountModal: React.FC<AccountModalProps> = ({
             ? Math.min(31, Math.max(1, Math.round(Number(annualFeeDay) || parsedCutoffDay)))
             : undefined,
         settledYears: annualFeeSettledYears,
+        deferSubtotalEnabled: annualFeeDeferEnabled || undefined,
+        deferSubtotalMonths: annualFeeDeferEnabled ? parsedAnnualFeeDeferMonths : undefined,
       },
       status,
       createdAt: editingAccount?.createdAt ?? new Date().toISOString(),
@@ -557,6 +574,8 @@ export const AccountModal: React.FC<AccountModalProps> = ({
     annualFeeMonth,
     annualFeeDay,
     annualFeeSettledYears,
+    annualFeeDeferEnabled,
+    parsedAnnualFeeDeferMonths,
     editingAccount,
     name,
     bank,
@@ -626,8 +645,8 @@ export const AccountModal: React.FC<AccountModalProps> = ({
 
   const estimatedPostSaveCardDebtMXN = useMemo(() => {
     const newAnnualFeeImpact =
-      activeAnnualFeePreview && activeAnnualFeePreview.affectsCurrentStatement
-        ? activeAnnualFeePreview.totalMXN
+      activeAnnualFeePreview && activeAnnualFeePreview.affectsUsedBalance
+        ? activeAnnualFeePreview.usedBalanceImpactMXN
         : 0;
     if (editingAccount && editingAccount.type === 'credit' && managedSyncIds) {
       const managedTxSet = new Set(managedSyncIds.managedTransactionIds);
@@ -649,8 +668,8 @@ export const AccountModal: React.FC<AccountModalProps> = ({
       );
       const oldAnnualFeeInfo = getActiveCycleAnnualFee(editingAccount);
       const oldAnnualFeeImpact =
-        oldAnnualFeeInfo && oldAnnualFeeInfo.affectsCurrentStatement
-          ? oldAnnualFeeInfo.totalMXN
+        oldAnnualFeeInfo && oldAnnualFeeInfo.affectsUsedBalance
+          ? oldAnnualFeeInfo.usedBalanceImpactMXN
           : 0;
       const base = (calculatedBalance ?? 0) - oldManagedImpact - oldAnnualFeeImpact;
       return Math.max(0, round2(base + draftedIncludedBalanceMXN + newAnnualFeeImpact));
@@ -837,6 +856,8 @@ export const AccountModal: React.FC<AccountModalProps> = ({
                   : undefined,
               settledYears:
                 Object.keys(annualFeeSettledYears).length > 0 ? annualFeeSettledYears : undefined,
+              deferSubtotalEnabled: annualFeeDeferEnabled || undefined,
+              deferSubtotalMonths: annualFeeDeferEnabled ? parsedAnnualFeeDeferMonths : undefined,
             }
           : undefined;
 
@@ -2254,6 +2275,152 @@ export const AccountModal: React.FC<AccountModalProps> = ({
                               </div>
                             </div>
 
+                            {/* Interruptor opcional: Simular diferimiento de subtotal (IVA en 1er corte) */}
+                            <div className="rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#121215] px-3 py-2.5 space-y-2.5">
+                              <div className="flex items-center justify-between gap-3">
+                                <div className="min-w-0">
+                                  <div className="text-[11px] font-semibold text-zinc-900 dark:text-zinc-100">
+                                    Simular diferimiento de subtotal (IVA en 1er corte)
+                                  </div>
+                                  <p className="mt-0.5 text-[11px] text-zinc-500 dark:text-zinc-400">
+                                    {annualFeeDeferEnabled
+                                      ? `El IVA (${annualFeeBreakdown.ivaPct}%) se exige íntegro en el 1er corte y el subtotal sin IVA se divide en ${parsedAnnualFeeDeferMonths} cuota(s) mensuales (ajuste de centavos en la última).`
+                                      : 'Desactivado (regla bancaria estándar): el total con IVA entra completo en el corte correspondiente.'}
+                                  </p>
+                                </div>
+                                <button
+                                  type="button"
+                                  role="switch"
+                                  aria-checked={annualFeeDeferEnabled}
+                                  aria-label="Simular diferimiento de subtotal (IVA en 1er corte)"
+                                  onClick={() => setAnnualFeeDeferEnabled((prev) => !prev)}
+                                  className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border-2 border-transparent transition-colors focus:outline-none focus:ring-2 focus:ring-emerald-500/40 ${
+                                    annualFeeDeferEnabled
+                                      ? 'bg-emerald-600'
+                                      : 'bg-zinc-300 dark:bg-zinc-700'
+                                  }`}
+                                >
+                                  <span
+                                    aria-hidden="true"
+                                    className={`pointer-events-none inline-block h-4 w-4 transform rounded-full bg-white shadow-sm transition-transform ${
+                                      annualFeeDeferEnabled ? 'translate-x-4' : 'translate-x-0'
+                                    }`}
+                                  />
+                                </button>
+                              </div>
+
+                              {annualFeeDeferEnabled && (
+                                <div className="space-y-2.5 pt-2 border-t border-zinc-200/80 dark:border-zinc-800/80">
+                                  <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <span className="text-[11px] font-medium text-zinc-700 dark:text-zinc-300">
+                                      Cuotas / meses del subtotal
+                                    </span>
+                                    <div className="flex flex-wrap items-center gap-1.5">
+                                      {[3, 6, 12].map((preset) => {
+                                        const isActive = parsedAnnualFeeDeferMonths === preset;
+                                        return (
+                                          <button
+                                            key={preset}
+                                            type="button"
+                                            onClick={() => setAnnualFeeDeferMonths(String(preset))}
+                                            className={`rounded-md border px-2 py-1 font-mono text-[11px] font-medium transition-colors ${
+                                              isActive
+                                                ? 'border-emerald-500/60 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                                                : 'border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-[#09090B] text-zinc-600 dark:text-zinc-300 hover:border-zinc-300 dark:hover:border-zinc-700'
+                                            }`}
+                                          >
+                                            {preset}m
+                                          </button>
+                                        );
+                                      })}
+                                      <div className="flex items-center gap-1">
+                                        <input
+                                          type="number"
+                                          min={1}
+                                          max={36}
+                                          step={1}
+                                          aria-label="Número libre de cuotas para anualidad"
+                                          value={annualFeeDeferMonths}
+                                          onChange={(e) => setAnnualFeeDeferMonths(e.target.value)}
+                                          className="w-16 rounded-md border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-[#09090B] px-2 py-1 text-center font-mono text-xs tabular-nums text-zinc-900 dark:text-zinc-100 focus:border-emerald-500 focus:outline-none"
+                                        />
+                                        <span className="text-[11px] text-zinc-500">meses</span>
+                                      </div>
+                                    </div>
+                                  </div>
+
+                                  {activeAnnualFeePreview &&
+                                    activeAnnualFeePreview.deferredSchedule.length > 0 && (() => {
+                                      const sched = activeAnnualFeePreview.deferredSchedule;
+                                      const first = sched[0];
+                                      const last = sched[sched.length - 1];
+                                      const hasPennyAdjust =
+                                        sched.length > 1 &&
+                                        last.subtotalPartMXN !== first.subtotalPartMXN;
+                                      const schedTotal = round2(
+                                        sched.reduce((sum, entry) => sum + entry.amountMXN, 0)
+                                      );
+                                      return (
+                                        <div className="rounded-lg border border-emerald-500/25 bg-emerald-500/5 px-3 py-2 text-[11px] space-y-1.5">
+                                          <div className="flex flex-wrap items-center justify-between gap-2">
+                                            <span className="text-zinc-600 dark:text-zinc-300">
+                                              1er corte ({first.statementCutoffLabel} · Pago{' '}
+                                              {first.paymentMonthLabel}):
+                                            </span>
+                                            <span className="font-mono font-semibold tabular-nums text-emerald-700 dark:text-emerald-300">
+                                              {formatMXN(first.amountMXN)}
+                                              {first.ivaPartMXN > 0 && (
+                                                <span className="font-normal text-zinc-500 dark:text-zinc-400">
+                                                  {' '}
+                                                  ({formatMXN(first.subtotalPartMXN)} + IVA{' '}
+                                                  {formatMXN(first.ivaPartMXN)})
+                                                </span>
+                                              )}
+                                            </span>
+                                          </div>
+                                          {sched.length >= 3 && (
+                                            <div className="flex flex-wrap items-center justify-between gap-2">
+                                              <span className="text-zinc-600 dark:text-zinc-300">
+                                                Cuotas 2 a {sched.length - 1} (solo subtotal):
+                                              </span>
+                                              <span className="font-mono font-medium tabular-nums text-zinc-900 dark:text-zinc-100">
+                                                {formatMXN(sched[1].amountMXN)}/mes
+                                              </span>
+                                            </div>
+                                          )}
+                                          {sched.length >= 2 && (
+                                            <div className="flex flex-wrap items-center justify-between gap-2">
+                                              <span className="text-zinc-600 dark:text-zinc-300">
+                                                Última cuota ({sched.length}/{sched.length} ·{' '}
+                                                {last.statementCutoffLabel}):
+                                              </span>
+                                              <span className="font-mono font-medium tabular-nums text-zinc-900 dark:text-zinc-100">
+                                                {formatMXN(last.amountMXN)}
+                                                {hasPennyAdjust && (
+                                                  <span className="font-sans text-[10px] text-zinc-500 dark:text-zinc-400">
+                                                    {' '}
+                                                    (ajuste centavos)
+                                                  </span>
+                                                )}
+                                              </span>
+                                            </div>
+                                          )}
+                                          <div className="flex items-center justify-between gap-2 border-t border-emerald-500/20 pt-1 text-[10px] text-zinc-500 dark:text-zinc-400">
+                                            <span>
+                                              Total diferido en {sched.length}{' '}
+                                              {sched.length === 1 ? 'corte' : 'cortes'}
+                                            </span>
+                                            <span className="font-mono font-semibold tabular-nums text-zinc-700 dark:text-zinc-200">
+                                              {formatMXN(schedTotal)}
+                                            </span>
+                                          </div>
+                                        </div>
+                                      );
+                                    })()}
+                                </div>
+                              )}
+                            </div>
+
                             {activeAnnualFeePreview && (
                               <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#121215] px-3 py-2.5 text-[11px]">
                                 <div className="min-w-0 space-y-0.5">
@@ -2271,12 +2438,20 @@ export const AccountModal: React.FC<AccountModalProps> = ({
                                   <div className="text-zinc-500 dark:text-zinc-400">
                                     {activeAnnualFeePreview.isExempt
                                       ? 'No se suma al saldo de la tarjeta ni al PNGI en este ciclo.'
-                                      : activeAnnualFeePreview.affectsUsedBalance &&
-                                          activeAnnualFeePreview.isPostCutoff
-                                        ? `Cobro ${formatDateES(activeAnnualFeePreview.chargeDate)} (post-corte) · Sumada al saldo total usado, sin afectar el PNGI del corte ya cerrado.`
-                                        : activeAnnualFeePreview.affectsCurrentPNGI
-                                          ? `Cobro ${formatDateES(activeAnnualFeePreview.chargeDate)} · Sumada al saldo total usado y al PNGI del corte vigente.`
-                                          : `Cobro programado el ${formatDateES(activeAnnualFeePreview.chargeDate)} · Incluida en calendario y proyecciones anuales.`}
+                                      : activeAnnualFeePreview.isDeferredSubtotal
+                                        ? activeAnnualFeePreview.affectsCurrentPNGI &&
+                                          activeAnnualFeePreview.activeInstallment
+                                          ? `Cuota ${activeAnnualFeePreview.activeInstallment.installmentNumber}/${activeAnnualFeePreview.activeInstallment.totalInstallments} (${formatMXN(activeAnnualFeePreview.currentStatementDueMXN)}) sumada al PNGI vigente · Saldo pendiente diferido: ${formatMXN(activeAnnualFeePreview.usedBalanceImpactMXN)}.`
+                                          : activeAnnualFeePreview.affectsUsedBalance &&
+                                              activeAnnualFeePreview.isPostCutoff
+                                            ? `Cobro ${formatDateES(activeAnnualFeePreview.chargeDate)} (post-corte) · 1er corte (${formatMXN(activeAnnualFeePreview.deferredSchedule[0]?.amountMXN ?? activeAnnualFeePreview.totalMXN)} con IVA) entra al siguiente corte, sin afectar el PNGI ya cerrado.`
+                                            : `Cobro programado el ${formatDateES(activeAnnualFeePreview.chargeDate)} · Diferido a ${activeAnnualFeePreview.deferSubtotalMonths} cuota(s) con IVA completo en el 1er corte.`
+                                        : activeAnnualFeePreview.affectsUsedBalance &&
+                                            activeAnnualFeePreview.isPostCutoff
+                                          ? `Cobro ${formatDateES(activeAnnualFeePreview.chargeDate)} (post-corte) · Sumada al saldo total usado, sin afectar el PNGI del corte ya cerrado.`
+                                          : activeAnnualFeePreview.affectsCurrentPNGI
+                                            ? `Cobro ${formatDateES(activeAnnualFeePreview.chargeDate)} · Sumada al saldo total usado y al PNGI del corte vigente.`
+                                            : `Cobro programado el ${formatDateES(activeAnnualFeePreview.chargeDate)} · Incluida en calendario y proyecciones anuales.`}
                                   </div>
                                 </div>
                                 <label className="inline-flex items-center gap-2 shrink-0 cursor-pointer select-none">

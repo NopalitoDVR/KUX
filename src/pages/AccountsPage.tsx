@@ -317,7 +317,10 @@ export const AccountsPage: React.FC<AccountsPageProps> = ({
                               {cs.activeAnnualFee?.isExempt
                                 ? 'Exenta en este ciclo'
                                 : cs.activeAnnualFee
-                                  ? cs.activeAnnualFee.cycleSummaryLabel
+                                  ? cs.activeAnnualFee.isDeferredSubtotal &&
+                                    cs.activeAnnualFee.deferredSchedule.length > 0
+                                    ? `Diferida ${cs.activeAnnualFee.deferSubtotalMonths}m · 1er corte ${formatMXN(cs.activeAnnualFee.deferredSchedule[0].amountMXN)} (c/IVA) · ${cs.activeAnnualFee.cycleSummaryLabel}`
+                                    : cs.activeAnnualFee.cycleSummaryLabel
                                   : `cobro en ${MONTHS_FULL_ES[Math.max(0, Math.min(11, cs.card.annualFee.chargeMonth - 1))]}`}
                               )
                             </span>

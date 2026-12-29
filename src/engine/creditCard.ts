@@ -95,7 +95,9 @@ export function computeCreditCardSummary(
   const daysToPaymentDue = Math.max(0, diffDaysISO(referenceDate, nextPaymentDueDate));
 
   const activeAnnualFee = getActiveCycleAnnualFee(card, referenceDate);
-  const activeAnnualFeeMXN = activeAnnualFee?.affectsUsedBalance ? activeAnnualFee.totalMXN : 0;
+  const activeAnnualFeeMXN = activeAnnualFee?.affectsUsedBalance
+    ? activeAnnualFee.usedBalanceImpactMXN
+    : 0;
 
   const creditLimitMXN = round2(card.creditLimit * card.initialExchangeRate);
   const rawDebt = computeAccountBalanceMXN(card, transactions, referenceDate);
@@ -208,10 +210,17 @@ export function computeCreditCardSummary(
     }
   }
 
-  // If the annual fee occurred AFTER the last closed cutoff and is not exempt,
-  // it belongs to the NEXT cutoff statement (post-cutoff), NOT the already-closed cutoff's PNGI.
-  if (activeAnnualFee && activeAnnualFee.affectsUsedBalance && activeAnnualFee.isPostCutoff) {
-    postCutoffPurchasesMXN = round2(postCutoffPurchasesMXN + activeAnnualFee.totalMXN);
+  // Exclude any portion of an active annual fee not due in the already-closed cutoff's PNGI:
+  // - Standard mode post-cutoff: full totalMXN belongs to the NEXT cutoff, not closed PNGI.
+  // - Deferred subtotal mode: future installments (remaining - currentStatementDueMXN) belong to future cutoffs;
+  //   only the active cuota (cuota 1 + 100% IVA on 1st cutoff, or subtotal cuota k) enters closed PNGI.
+  if (activeAnnualFee && activeAnnualFee.affectsUsedBalance) {
+    const deferredAnnualFeePortion = round2(
+      Math.max(0, activeAnnualFee.usedBalanceImpactMXN - activeAnnualFee.currentStatementDueMXN)
+    );
+    if (deferredAnnualFeePortion > 0) {
+      postCutoffPurchasesMXN = round2(postCutoffPurchasesMXN + deferredAnnualFeePortion);
+    }
   }
 
   // Period balance at last cutoff = revolving balance before post-cutoff purchases + current cycle installment due

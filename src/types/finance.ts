@@ -164,6 +164,9 @@ export interface CreditCardAnnualFee {
   totalWithIVAMXN: number;
   chargeMonth: number; // 1..12
   chargeDay?: number; // 1..31 (optional, defaults to 1)
+  /** Optional simulation: defer subtotal across N monthly installments while charging 100% of IVA in 1st applicable cutoff */
+  deferSubtotalEnabled?: boolean;
+  deferSubtotalMonths?: number;
   /** Status per billing year (e.g. { "2026": "paid" | "exempt" }). Missing = pending */
   settledYears?: Record<string, AnnualFeeCycleStatus>;
 }

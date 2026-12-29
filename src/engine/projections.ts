@@ -640,8 +640,23 @@ export function compute12MonthProjectionAndSolvency(
   // 1. Resolve all active automation occurrences across the 12-month horizon
   const allOccurrences = resolveOccurrencesInRange(db, globalStart, globalEnd, todayISO);
 
-  // 2. Track remaining revolving debt to model realistic monthly paydown burden
-  let simulatedRevolvingDebt = metrics.totalRevolvingDebtMXN;
+  // 2. Track remaining revolving debt to model realistic monthly paydown burden.
+  // Exclude remaining deferred annual fee cuotas from revolving debt because each cuota is
+  // explicitly scheduled in `anualidadesTarjetas` in its exact payment month.
+  const activeDeferredAnnualFeeRemainingMXN = round2(
+    creditCards.reduce((sum, card) => {
+      if (card.status !== 'active') return sum;
+      const activeAf = getActiveCycleAnnualFee(card, todayISO);
+      if (activeAf && activeAf.affectsUsedBalance && activeAf.isDeferredSubtotal) {
+        return sum + activeAf.usedBalanceImpactMXN;
+      }
+      return sum;
+    }, 0)
+  );
+  let simulatedRevolvingDebt = Math.max(
+    0,
+    round2(metrics.totalRevolvingDebtMXN - activeDeferredAnnualFeeRemainingMXN)
+  );
   const avgCardMonthlyRate =
     creditCards.length > 0
       ? creditCards.reduce((s, c) => s + c.ordinaryAnnualRate, 0) / creditCards.length / 100 / 12
@@ -755,7 +770,12 @@ export function compute12MonthProjectionAndSolvency(
       const af = getCreditCardAnnualFeeForMonth(card, spec.month, spec.year);
       if (!af || af.status === 'exempt') continue;
       const activeAf = getActiveCycleAnnualFee(card, todayISO);
-      if (activeAf && activeAf.affectsUsedBalance && activeAf.billingYear === spec.year) {
+      if (
+        !af.isDeferredSubtotal &&
+        activeAf &&
+        activeAf.affectsUsedBalance &&
+        activeAf.billingYear === spec.year
+      ) {
         continue;
       }
       anualidadesTarjetas = round2(anualidadesTarjetas + af.totalMXN);

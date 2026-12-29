@@ -498,7 +498,7 @@ export function computeAccountBalanceMXN(
   if (account.type === 'credit' && account.status !== 'closed') {
     const activeAnnualFee = getActiveCycleAnnualFee(account, asOfDate ?? getTodayISO());
     if (activeAnnualFee && activeAnnualFee.affectsUsedBalance) {
-      debt = round2(debt + activeAnnualFee.totalMXN);
+      debt = round2(debt + activeAnnualFee.usedBalanceImpactMXN);
     }
   }
 
